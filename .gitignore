@@ -10,7 +10,6 @@ temp/
 tmp/
 .tmp/
 .opencode/
-.agents/
 
 # Python specific
 *.pyc

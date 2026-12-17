@@ -1,0 +1,16 @@
+{
+  "schema": 3,
+  "slug": "omniverse-v2",
+  "skills": {
+    "categories": [],
+    "include": []
+  },
+  "agents": {
+    "categories": [],
+    "include": []
+  },
+  "mcp": {
+    "categories": [],
+    "include": []
+  }
+}

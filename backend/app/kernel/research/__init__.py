@@ -10,6 +10,7 @@ from app.kernel.research.ports import (
     ResearchBrief,
     ResearchPorts,
     ResearchScope,
+    SourceCandidate,
     StructuredProposal,
 )
 
@@ -24,5 +25,6 @@ __all__ = [
     "ResearchPorts",
     "ResearchResult",
     "ResearchScope",
+    "SourceCandidate",
     "StructuredProposal",
 ]

@@ -4,7 +4,7 @@ import ipaddress
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from app.kernel.decisions.base import Decision
+from app.kernel.decisions.base import Decision, DecisionBatch
 
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 
@@ -14,6 +14,45 @@ class AcquisitionUrlInputs:
     url: str
     resolved_addresses: tuple[str, ...] = ()
     allow_private: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AcquisitionCandidate:
+    subject_id: str
+    url: str
+    resolved_addresses: tuple[str, ...] = ()
+    allow_private: bool = False
+
+
+def decide_acquisition_batch(
+    candidates: tuple[AcquisitionCandidate, ...],
+) -> DecisionBatch:
+    decisions = []
+    for candidate in candidates:
+        decision = decide_acquisition_url(
+            AcquisitionUrlInputs(
+                url=candidate.url,
+                resolved_addresses=candidate.resolved_addresses,
+                allow_private=candidate.allow_private,
+            )
+        )
+        decisions.append(
+            Decision(
+                model="acquisition_batch",
+                outcome=decision.outcome,
+                allowed=decision.allowed,
+                reasons=decision.reasons,
+                subject_id=candidate.subject_id,
+                destination="FETCH" if decision.allowed else "BLOCK",
+            )
+        )
+    allowed = tuple(item for item in decisions if item.allowed)
+    return DecisionBatch(
+        model="acquisition_batch",
+        decisions=tuple(decisions),
+        outcome="FETCH" if allowed else "BLOCK",
+        reasons=("ACQUISITION_SELECTION_COMPLETE",),
+    )
 
 
 def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
@@ -38,6 +77,7 @@ def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
         outcome="ALLOW",
         allowed=True,
         reasons=("URL_POLICY_SATISFIED",),
+        destination="FETCH",
     )
 
 
@@ -47,4 +87,5 @@ def _block(reason: str) -> Decision:
         outcome="BLOCK",
         allowed=False,
         reasons=(reason,),
+        destination="BLOCK",
     )

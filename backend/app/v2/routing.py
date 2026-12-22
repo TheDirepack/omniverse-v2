@@ -11,7 +11,11 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.kernel.decisions.routing import RouteCandidateInputs, decide_route_candidate
+from app.kernel.decisions.routing import (
+    RouteBatchInputs,
+    RouteCandidateInputs,
+    decide_route_batch,
+)
 from app.kernel.decisions.routing import effective_input_window as kernel_input_window
 from app.v2.credentials import CredentialService
 from app.v2.logging import redact
@@ -332,29 +336,32 @@ class ProviderRouter:
             },
             **correlation,
         )
-        for (
-            candidate_id,
-            provider_model_id,
-            model_name,
-            context_window,
-            output_limit,
-            supports_tools,
-            supports_structured,
-            supports_text,
-            provider_id,
-            provider_kind,
-            candidate_cooldown,
-            credential_refs,
-        ) in snapshots:
-            candidate_retryable: ProviderError | None = None
+        route_inputs = []
+        snapshot_by_id = {}
+        for snapshot in snapshots:
+            (
+                candidate_id,
+                provider_model_id,
+                model_name,
+                context_window,
+                output_limit,
+                supports_tools,
+                supports_structured,
+                supports_text,
+                provider_id,
+                provider_kind,
+                candidate_cooldown,
+                credential_refs,
+            ) = snapshot
             output = (
                 requirements.output_tokens
                 or request.max_output_tokens
                 or output_limit
                 or 0
             )
-            adapter = self.adapters.get(provider_id)
-            route_decision = decide_route_candidate(
+            subject_id = f"{candidate_id}:{provider_model_id}"
+            snapshot_by_id[subject_id] = snapshot
+            route_inputs.append(
                 RouteCandidateInputs(
                     supports_tools=bool(supports_tools),
                     supports_structured=bool(supports_structured),
@@ -368,28 +375,65 @@ class ProviderRouter:
                     input_tokens=requirements.input_tokens,
                     cooldown_until=candidate_cooldown,
                     now=now,
-                    adapter_available=adapter is not None,
+                    adapter_available=self.adapters.get(provider_id) is not None,
                     structured_output_invalid=(
                         candidate_id,
                         provider_model_id,
                     )
                     in unavailable_candidate_executions,
-                    credential_count=1,
+                    credential_count=len(credential_refs),
+                    subject_id=subject_id,
                 )
             )
-            if not route_decision.allowed:
-                skip_data = {
-                    "candidate_id": candidate_id,
-                    "provider_id": provider_id,
-                    "model_id": model_name,
-                    "reason": route_decision.reasons[0],
-                }
-                if route_decision.reasons[0] == "STRUCTURED_OUTPUT_INVALID":
-                    skip_data["provider_model_id"] = provider_model_id
+        route_batch = decide_route_batch(RouteBatchInputs(tuple(route_inputs)))
+        selected_ids = set(route_batch.ids_for("TRY"))
+        for decision in route_batch.for_destination("SKIP"):
+            snapshot = snapshot_by_id[decision.subject_id]
+            skip_data = {
+                "candidate_id": snapshot[0],
+                "provider_id": snapshot[8],
+                "model_id": snapshot[2],
+                "reason": decision.reasons[0],
+            }
+            if decision.reasons[0] == "STRUCTURED_OUTPUT_INVALID":
+                skip_data["provider_model_id"] = snapshot[1]
+            self._log(
+                "route.candidate.skipped",
+                "Candidate skipped",
+                data=skip_data,
+                **correlation,
+            )
+        for snapshot in snapshots:
+            (
+                candidate_id,
+                provider_model_id,
+                model_name,
+                _context_window,
+                _output_limit,
+                _supports_tools,
+                _supports_structured,
+                _supports_text,
+                provider_id,
+                provider_kind,
+                _candidate_cooldown,
+                credential_refs,
+            ) = snapshot
+            candidate_retryable: ProviderError | None = None
+            adapter = self.adapters.get(provider_id)
+            subject_id = f"{candidate_id}:{provider_model_id}"
+            if subject_id not in selected_ids:
+                continue
+            if (candidate_id, provider_model_id) in unavailable_candidate_executions:
                 self._log(
                     "route.candidate.skipped",
                     "Candidate skipped",
-                    data=skip_data,
+                    data={
+                        "candidate_id": candidate_id,
+                        "provider_id": provider_id,
+                        "model_id": model_name,
+                        "provider_model_id": provider_model_id,
+                        "reason": "STRUCTURED_OUTPUT_INVALID",
+                    },
                     **correlation,
                 )
                 continue

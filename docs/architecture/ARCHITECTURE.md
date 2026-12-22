@@ -76,10 +76,14 @@ Decision models (pure)
 
 Rules:
 
-1. **Decision models are pure.** Inputs are explicit snapshots. Outputs are
-   `Decision(model, outcome, allowed, reasons)`.
-2. **Execution stays behind ports.** Fetching, model calls, and SQLite writes
-   happen only after a decision says they may.
+1. **Decision models are pure and batched.** Inputs are explicit snapshots of
+   every item under consideration. One pass returns a `DecisionBatch`: a
+   placement for each item, with `subject_id` and `destination`.
+2. **Execution stays behind ports.** Discovery may snapshot URLs and DNS
+   answers. Fetching happens only after the acquisition batch returns `FETCH`.
+   Model calls, parsing, credential resolution, and SQLite writes likewise run
+   only after a batch says where items go. Those steps cannot be decision
+   models.
 3. **Models propose; policy promotes.** Audit verdicts are inputs to promotion,
    not canon writes.
 4. **Completion is a policy, not a summary.** Unresolved questions, missing
@@ -102,8 +106,31 @@ Rules:
 | `completion` | Is the research goal actually met? | `COMPLETE`, `PARTIAL` |
 | `gap_loop` | Continue, record unknowns, or stop? | `CONTINUE`, `RECORD_UNKNOWNS`, `STOP_*` |
 | `source_strategy` | Wiki inventory, wiki discovery, or open search? | `USE_WIKI_INVENTORY`, `DISCOVER_WIKI`, `ALLOW_SEARCH`, `STOP_WIKI_ONLY` |
-| `route_candidate` | May this model/credential be tried? | `SELECT`, `SKIP` |
-| `acquisition_url` | May this URL be fetched? | `ALLOW`, `BLOCK` |
+| `route_batch` | Which candidates should be tried, and in what order? | `TRY`, `SKIP` |
+| `acquisition_batch` | Which URLs may be fetched? | `FETCH`, `BLOCK` |
+| `wiki_selection` | Which inventory pages answer which questions? | `ACQUIRE`, `SKIP` |
+| `evidence_routing` | Where does each fragment go? | `SUPPORT`, `QUALIFY`, `CONTRADICT`, `LEAD`, `REJECT` |
+| `audit_batch` | Which proposals may proceed to promotion? | `PROMOTE`, `HOLD` |
+| `promotion_batch` | Which fields enter canon? | `CANON`, `REJECT` |
+| `question_batch` | Which planned questions are resolved? | `RESOLVED`, `GAP` |
+| `gap_batch` | Which gaps retry, and which become unknowns? | `RETRY`, `UNKNOWN` |
+
+Single-item helpers remain for isolated validation. The kernel, routing, wiki
+selection, acquisition, audit, and promotion paths load a snapshot, ask one
+batch model, then execute only the destinations that batch returned.
+
+### What decision models cannot do
+
+Decision models select and place. They do not:
+
+- fetch URLs, resolve DNS, or drive a browser;
+- call language models for planning, extraction, synthesis, or audit;
+- parse HTML, PDFs, or images;
+- resolve credentials or write SQLite/blob state;
+- render HTMX or own worker leases.
+
+Those remain ports and adapters. After they return a snapshot, the next
+decision pass places every item at once.
 
 ### Package layout
 
@@ -125,7 +152,8 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.kernel
 
 - A from-scratch kernel with typed decision models and a research loop.
 - V2 run transitions, evidence eligibility, source policy, completion, gap-loop
-  continuation, wiki deferral, and route-candidate skips now call those models.
+  continuation, wiki selection, acquisition URL placement, audit aggregation,
+  field promotion, and route-candidate selection now call those batch models.
 - Focused unit tests for every decision model and the research kernel.
 - This architecture record and a follow-up roadmap.
 - Removal of tracked `.superpowers/` local state.
@@ -137,8 +165,9 @@ provider adapters.
 ## Prioritized roadmap
 
 1. **Move remaining V2 gates onto decision models.** Excerpt grounding,
-   retry/lease eligibility, cancellation at safe boundaries, and URL/DNS policy
-   in `AcquisitionService` should become kernel decisions with the same tests.
+   retry/lease eligibility, and cancellation at safe boundaries should become
+   kernel decisions with the same tests. DNS resolution stays an IO port;
+   the acquisition batch places URLs after that snapshot exists.
 2. **Split the research workflow by step.** Each of inventory, plan, scout,
    acquire, extract, synthesize, audit, integrate, summarize, and complete
    becomes a small executor that loads inputs, asks a decision model, then

@@ -25,6 +25,13 @@ from app.kernel.decisions.source_strategy import (
     SourceStrategyInputs,
     decide_source_strategy,
 )
+from app.kernel.decisions.wiki_selection import (
+    WikiPageView,
+    WikiQuestionView,
+    WikiSelectionInputs,
+    decide_wiki_selection,
+    select_wiki_pages,
+)
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
 
@@ -184,30 +191,6 @@ def _inventory_metadata(canonical_url: str) -> tuple[str, list[str], list[str]]:
     aliases = [title]
     terms = sorted(set(_TERM_PATTERN.findall(title.casefold())))
     return title, aliases, terms
-
-
-def _terms(value: str) -> set[str]:
-    return set(_TERM_PATTERN.findall(value.casefold()))
-
-
-def _match_score(page: WikiInventoryPage, question: dict[str, Any]) -> int:
-    request_text = " ".join(
-        [str(question.get("question", "")), *question.get("queries", ())]
-    ).casefold()
-    request_terms = _terms(request_text)
-    if not request_terms:
-        return 0
-    score = 0
-    for text, weight in (
-        (page.title, 4),
-        *((alias, 3) for alias in page.aliases_json),
-        *((term, 2) for term in page.section_terms_json),
-    ):
-        normalized = " ".join(_TERM_PATTERN.findall(str(text).casefold()))
-        if normalized and normalized in request_text:
-            score += weight * 10
-        score += weight * len(_terms(str(text)) & request_terms)
-    return score
 
 
 class WikiResearchFoundation:
@@ -446,15 +429,9 @@ class WikiResearchFoundation:
     ) -> tuple[WikiQueueSelection, ...]:
         """Match title, alias, and section terms with stable URL queue ordering."""
 
-        capacities = {
-            str(question["id"]): int(question["source_budget"])
-            for question in questions
-        }
         question_priorities = {
             str(question["id"]): int(question["priority"]) for question in questions
         }
-        remaining = dict(capacities)
-        matches: list[tuple[int, int, str, str, WikiInventoryPage]] = []
         with Session(self.engine) as session:
             pages = session.scalars(
                 select(WikiInventoryPage)
@@ -472,60 +449,47 @@ class WikiResearchFoundation:
                     )
                 ).all()
             }
-            for question in questions:
-                question_id = str(question["id"])
-                for page in pages:
-                    prior = existing.get(page.id)
-                    if prior is not None and prior.status in _TERMINAL_QUEUE_STATUSES:
-                        continue
-                    score = _match_score(page, question)
-                    if score:
-                        matches.append(
-                            (
-                                int(question["priority"]),
-                                -score,
-                                page.canonical_url,
-                                question_id,
-                                page,
-                            )
-                        )
-        selected_by_page: dict[str, dict[str, Any]] = {}
-        for priority, negative_score, _url, question_id, page in sorted(matches):
-            if remaining.get(question_id, 0) <= 0:
-                continue
-            remaining[question_id] -= 1
-            selection = selected_by_page.setdefault(
-                page.id,
-                {
-                    "page": page,
-                    "question_ids": [],
-                    "priority": priority,
-                    "score": -negative_score,
-                },
+            pages_by_id = {page.id: page for page in pages}
+            terminal_page_ids = frozenset(
+                page_id
+                for page_id, item in existing.items()
+                if item.status in _TERMINAL_QUEUE_STATUSES
             )
-            selection["question_ids"].append(question_id)
-            selection["priority"] = min(int(selection["priority"]), priority)
-            selection["score"] = max(int(selection["score"]), -negative_score)
+        selection_inputs = WikiSelectionInputs(
+            pages=tuple(
+                WikiPageView(
+                    page_id=page.id,
+                    canonical_url=page.canonical_url,
+                    title=page.title,
+                    aliases=tuple(page.aliases_json),
+                    section_terms=tuple(page.section_terms_json),
+                )
+                for page in pages
+            ),
+            questions=tuple(
+                WikiQuestionView(
+                    question_id=str(question["id"]),
+                    question=str(question.get("question", "")),
+                    queries=tuple(question.get("queries", ())),
+                    priority=int(question["priority"]),
+                    source_budget=int(question["source_budget"]),
+                )
+                for question in questions
+            ),
+            terminal_page_ids=terminal_page_ids,
+        )
+        selection_batch = decide_wiki_selection(selection_inputs)
+        acquire_ids = set(selection_batch.ids_for("ACQUIRE"))
+        assignments = tuple(
+            assignment
+            for assignment in select_wiki_pages(selection_inputs)
+            if assignment.page_id in acquire_ids
+        )
         output: list[WikiQueueSelection] = []
         with Session(self.engine) as session, session.begin():
-            for value in sorted(
-                selected_by_page.values(),
-                key=lambda item: (
-                    int(item["priority"]),
-                    -int(item["score"]),
-                    item["page"].canonical_url,
-                ),
-            ):
-                page = value["page"]
-                question_ids = tuple(
-                    sorted(
-                        set(value["question_ids"]),
-                        key=lambda question_id: (
-                            question_priorities.get(question_id, 2**31 - 1),
-                            question_id,
-                        ),
-                    )
-                )
+            for assignment in assignments:
+                page = pages_by_id[assignment.page_id]
+                question_ids = assignment.question_ids
                 queue = session.scalar(
                     select(WikiPageQueue).where(
                         WikiPageQueue.workspace_id == workspace_id,
@@ -538,8 +502,8 @@ class WikiResearchFoundation:
                         workspace_id=workspace_id,
                         inventory_page_id=page.id,
                         question_ids_json=list(question_ids),
-                        priority=int(value["priority"]),
-                        score=int(value["score"]),
+                        priority=assignment.priority,
+                        score=assignment.score,
                         status="PENDING",
                         selected_at=self.clock(),
                     )
@@ -552,8 +516,8 @@ class WikiResearchFoundation:
                             question_id,
                         ),
                     )
-                    queue.priority = min(queue.priority, int(value["priority"]))
-                    queue.score = max(queue.score, int(value["score"]))
+                    queue.priority = min(queue.priority, assignment.priority)
+                    queue.score = max(queue.score, assignment.score)
                 output.append(
                     WikiQueueSelection(
                         queue_id=queue.id,

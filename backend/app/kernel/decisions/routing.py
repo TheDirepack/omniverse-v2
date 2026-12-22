@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from app.kernel.decisions.base import Decision
+from app.kernel.decisions.base import Decision, DecisionBatch
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +23,7 @@ class RouteCandidateInputs:
     adapter_available: bool
     structured_output_invalid: bool = False
     credential_count: int = 0
+    subject_id: str = ""
 
 
 def effective_input_window(
@@ -43,6 +44,40 @@ def _cooldown_active(cooldown_until: datetime | None, now: datetime) -> bool:
     if current.tzinfo is None and until.tzinfo is not None:
         current = current.replace(tzinfo=until.tzinfo)
     return until > current
+
+
+@dataclass(frozen=True, slots=True)
+class RouteBatchInputs:
+    candidates: tuple[RouteCandidateInputs, ...]
+
+
+def decide_route_batch(inputs: RouteBatchInputs) -> DecisionBatch:
+    decisions = []
+    rank = 0
+    for candidate in inputs.candidates:
+        decision = decide_route_candidate(candidate)
+        destination = "TRY" if decision.allowed else "SKIP"
+        reasons = decision.reasons
+        if decision.allowed:
+            reasons = (*decision.reasons, f"TRY_ORDER_{rank}")
+            rank += 1
+        decisions.append(
+            Decision(
+                model="route_batch",
+                outcome=decision.outcome,
+                allowed=decision.allowed,
+                reasons=reasons,
+                subject_id=candidate.subject_id,
+                destination=destination,
+            )
+        )
+    selected = tuple(item for item in decisions if item.destination == "TRY")
+    return DecisionBatch(
+        model="route_batch",
+        decisions=tuple(decisions),
+        outcome="TRY" if selected else "EXHAUSTED",
+        reasons=("ROUTE_SELECTION_COMPLETE",),
+    )
 
 
 def decide_route_candidate(inputs: RouteCandidateInputs) -> Decision:
@@ -69,6 +104,8 @@ def decide_route_candidate(inputs: RouteCandidateInputs) -> Decision:
         outcome="SELECT",
         allowed=True,
         reasons=("CANDIDATE_ELIGIBLE",),
+        subject_id=inputs.subject_id,
+        destination="TRY",
     )
 
 
@@ -78,4 +115,5 @@ def _skip(reason: str) -> Decision:
         outcome="SKIP",
         allowed=False,
         reasons=(reason,),
+        destination="SKIP",
     )

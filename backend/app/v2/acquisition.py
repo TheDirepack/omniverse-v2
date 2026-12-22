@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import ipaddress
 import json
 import socket
 from contextlib import suppress
@@ -23,6 +22,11 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.acquisition import (
+    AcquisitionCandidate,
+    AcquisitionUrlInputs,
+    decide_acquisition_url,
+)
 from app.v2.blobs import BlobStore
 from app.v2.config import cache_ttl_seconds
 from app.v2.logging import redact
@@ -439,21 +443,45 @@ def _policy_hash(policy: AcquisitionPolicy) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-async def _validate_url(url: str, resolver: Resolver, policy: AcquisitionPolicy) -> str:
+async def _resolve_candidate(
+    url: str, resolver: Resolver, policy: AcquisitionPolicy
+) -> AcquisitionCandidate:
     canonical = canonicalize_url(url)
     host = urlsplit(canonical).hostname
     assert host is not None
     addresses = await resolver.resolve(host)
     if not addresses:
         raise UrlPolicyError("host did not resolve")
-    for address in addresses:
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError as error:
-            raise UrlPolicyError("resolver returned an invalid address") from error
-        if not policy.allow_private and not ip.is_global:
-            raise UrlPolicyError("URL resolves to a non-public address")
-    return canonical
+    return AcquisitionCandidate(
+        subject_id=url,
+        url=canonical,
+        resolved_addresses=tuple(addresses),
+        allow_private=policy.allow_private,
+    )
+
+
+def _raise_for_acquisition_decision(decision) -> None:
+    if decision.allowed:
+        return
+    reason = decision.reasons[0] if decision.reasons else decision.outcome
+    if reason == "UNPARSEABLE_ADDRESS":
+        raise UrlPolicyError("resolver returned an invalid address")
+    if reason in {"NON_PUBLIC_ADDRESS", "LOOPBACK_HOST"}:
+        raise UrlPolicyError("URL resolves to a non-public address")
+    raise UrlPolicyError("URL must be an absolute http/https URL without credentials")
+
+
+async def _validate_url(url: str, resolver: Resolver, policy: AcquisitionPolicy) -> str:
+    candidate = await _resolve_candidate(url, resolver, policy)
+    decision = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url=candidate.url,
+            resolved_addresses=candidate.resolved_addresses,
+            allow_private=candidate.allow_private,
+        )
+    )
+    _raise_for_acquisition_decision(decision)
+    return candidate.url
 
 
 class AcquisitionService:
@@ -507,6 +535,11 @@ class AcquisitionService:
             )
         except Exception:
             pass
+
+    async def policy_snapshot(
+        self, url: str, policy: AcquisitionPolicy
+    ) -> AcquisitionCandidate:
+        return await _resolve_candidate(url, self.resolver, policy)
 
     async def validate_url(self, url: str, policy: AcquisitionPolicy) -> str:
         return await _validate_url(url, self.resolver, policy)

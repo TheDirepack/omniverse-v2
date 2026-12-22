@@ -11,6 +11,7 @@ from app.kernel.research.ports import (
     ProposalField,
     ResearchBrief,
     ResearchScope,
+    SourceCandidate,
     StructuredProposal,
 )
 
@@ -44,15 +45,27 @@ class _HappyPorts:
     def pending_wiki_pages(self, brief: ResearchBrief) -> int:
         return 1
 
-    def acquire(self, brief, questions):
+    def discover(self, brief, questions):
         return (
-            AcquiredSource(
+            SourceCandidate(
                 source_id="src-1",
                 url="https://example.test/engine",
                 source_class="PRIMARY",
                 lineage_id="manual",
-                body="The engine produces 40 MW.",
             ),
+        )
+
+    def acquire(self, brief, questions, candidates):
+        return tuple(
+            AcquiredSource(
+                source_id=candidate.source_id,
+                url=candidate.url,
+                source_class=candidate.source_class,
+                lineage_id=candidate.lineage_id,
+                body="The engine produces 40 MW.",
+                resolved_addresses=candidate.resolved_addresses,
+            )
+            for candidate in candidates
         )
 
     def extract(self, brief, questions, sources):
@@ -118,7 +131,11 @@ def test_research_kernel_promotes_only_accepted_evidence_backed_fields() -> None
     assert result.outcome == "COMPLETE"
     assert result.canon[0].value == "40 MW"
     assert result.canon[0].fragment_ids == ("frag-1",)
-    assert any(item.model == "promotion" and item.allowed for item in result.decisions)
+    assert any(
+        item.model == "promotion_batch" and item.destination == "CANON"
+        for item in result.decisions
+    )
+    assert any(batch.model == "promotion_batch" for batch in result.batches)
 
 
 @pytest.mark.unit
@@ -135,7 +152,7 @@ def test_research_kernel_keeps_contradicted_fields_out_of_canon() -> None:
     assert result.outcome == "PARTIAL"
     assert result.canon == ()
     assert any(
-        item.model == "audit_aggregation" and item.outcome == "CONTRADICTED"
+        item.model == "audit_batch" and item.outcome == "CONTRADICTED"
         for item in result.decisions
     )
 
@@ -143,17 +160,20 @@ def test_research_kernel_keeps_contradicted_fields_out_of_canon() -> None:
 @pytest.mark.unit
 def test_research_kernel_blocks_private_acquisition_targets() -> None:
     class _PrivatePorts(_HappyPorts):
-        def acquire(self, brief, questions):
+        def discover(self, brief, questions):
             return (
-                AcquiredSource(
+                SourceCandidate(
                     source_id="src-private",
                     url="http://127.0.0.1/engine",
                     source_class="PRIMARY",
                     lineage_id="manual",
-                    body="secret",
                     resolved_addresses=("127.0.0.1",),
                 ),
             )
+
+        def acquire(self, brief, questions, candidates):
+            assert candidates == ()
+            return ()
 
         def extract(self, brief, questions, sources):
             assert sources == ()
@@ -168,6 +188,6 @@ def test_research_kernel_blocks_private_acquisition_targets() -> None:
     result = ResearchKernel().run(_brief(max_gap_loops=0), _PrivatePorts())
     assert result.canon == ()
     assert any(
-        item.model == "acquisition_url" and not item.allowed
+        item.model == "acquisition_batch" and item.destination == "BLOCK"
         for item in result.decisions
     )

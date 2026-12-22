@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision
+from app.kernel.decisions.base import Decision, DecisionBatch
 
 QUALIFYING_FIELDS = frozenset({"qualifier", "limitation", "limits", "conditions"})
 SUPPORT_ROLES = frozenset({"SUPPORTS", "QUALIFIES"})
@@ -38,6 +38,70 @@ class EvidenceEligibilityInputs:
     evidence: dict[str, EvidenceRecord]
     field_name: str = "field"
     field_value: object = None
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRoutingInputs:
+    scope: ResearchScopeView
+    evidence: tuple[EvidenceRecord, ...]
+
+
+def decide_evidence_routing(inputs: EvidenceRoutingInputs) -> DecisionBatch:
+    decisions = []
+    for item in inputs.evidence:
+        reasons: list[str] = []
+        if item.world_id != inputs.scope.world_id:
+            reasons.append("WORLD_OUT_OF_SCOPE")
+        if item.continuity != inputs.scope.continuity:
+            reasons.append("CONTINUITY_OUT_OF_SCOPE")
+        if item.era_or_timepoint != inputs.scope.era_or_timepoint:
+            reasons.append("ERA_OUT_OF_SCOPE")
+        if item.branch_id != inputs.scope.branch_id:
+            reasons.append("BRANCH_OUT_OF_SCOPE")
+        if sorted(item.conditions) != sorted(inputs.scope.conditions):
+            reasons.append("CONDITIONS_OUT_OF_SCOPE")
+        if not set(inputs.scope.subject_ids) & set(item.subject_ids):
+            reasons.append("SUBJECT_OUT_OF_SCOPE")
+        if reasons:
+            destination = "REJECT"
+            outcome = "OUT_OF_SCOPE"
+            allowed = False
+        elif item.support_role == "SUPPORTS":
+            destination = "SUPPORT"
+            outcome = "SUPPORT"
+            allowed = True
+            reasons = ["ROLE_SUPPORTS"]
+        elif item.support_role == "QUALIFIES":
+            destination = "QUALIFY"
+            outcome = "QUALIFY"
+            allowed = True
+            reasons = ["ROLE_QUALIFIES"]
+        elif item.support_role == "CONTRADICTS":
+            destination = "CONTRADICT"
+            outcome = "CONTRADICT"
+            allowed = True
+            reasons = ["ROLE_CONTRADICTS"]
+        else:
+            destination = "LEAD"
+            outcome = "LEAD_ONLY"
+            allowed = False
+            reasons = ["ROLE_NOT_EVIDENCE"]
+        decisions.append(
+            Decision(
+                model="evidence_routing",
+                outcome=outcome,
+                allowed=allowed,
+                reasons=tuple(reasons),
+                subject_id=item.evidence_id,
+                destination=destination,
+            )
+        )
+    return DecisionBatch(
+        model="evidence_routing",
+        decisions=tuple(decisions),
+        outcome="ROUTED",
+        reasons=("EVIDENCE_ROUTING_COMPLETE",),
+    )
 
 
 def decide_evidence_eligibility(inputs: EvidenceEligibilityInputs) -> Decision:
@@ -86,10 +150,12 @@ def decide_evidence_eligibility(inputs: EvidenceEligibilityInputs) -> Decision:
             outcome="INELIGIBLE",
             allowed=False,
             reasons=unique,
+            destination="REJECT",
         )
     return Decision(
         model="evidence_eligibility",
         outcome="ELIGIBLE",
         allowed=True,
         reasons=("SCOPE_AND_ROLE_MATCH",),
+        destination="SUPPORT",
     )

@@ -337,3 +337,193 @@ def test_acquisition_url_blocks_private_and_non_http_targets() -> None:
     assert blocked.reasons == ("NON_PUBLIC_ADDRESS",)
     scheme = decide_acquisition_url(AcquisitionUrlInputs(url="file:///etc/passwd"))
     assert scheme.reasons == ("SCHEME_NOT_ALLOWED",)
+
+
+@pytest.mark.unit
+def test_batch_models_place_every_item_in_one_pass() -> None:
+    from app.kernel.decisions.acquisition import (
+        AcquisitionCandidate,
+        decide_acquisition_batch,
+    )
+    from app.kernel.decisions.audit import ProposalAuditView, decide_audit_batch
+    from app.kernel.decisions.completion import decide_question_batch
+    from app.kernel.decisions.evidence import (
+        EvidenceRoutingInputs,
+        decide_evidence_routing,
+    )
+    from app.kernel.decisions.gap_loop import decide_gap_batch
+    from app.kernel.decisions.promotion import decide_promotion_batch
+    from app.kernel.decisions.routing import RouteBatchInputs, decide_route_batch
+    from app.kernel.decisions.wiki_selection import (
+        WikiPageView,
+        WikiQuestionView,
+        WikiSelectionInputs,
+        decide_wiki_selection,
+    )
+
+    acquisition = decide_acquisition_batch(
+        (
+            AcquisitionCandidate("ok", "https://example.test/page", ("1.1.1.1",)),
+            AcquisitionCandidate("bad", "http://127.0.0.1/secret", ("127.0.0.1",)),
+        )
+    )
+    assert acquisition.ids_for("FETCH") == ("ok",)
+    assert acquisition.ids_for("BLOCK") == ("bad",)
+
+    now = datetime.now(timezone.utc)
+    routing = decide_route_batch(
+        RouteBatchInputs(
+            (
+                RouteCandidateInputs(
+                    supports_tools=True,
+                    supports_structured=True,
+                    supports_text=True,
+                    context_window=40_000,
+                    provider_kind="OPENAI",
+                    output_tokens=1_000,
+                    require_tools=False,
+                    require_structured=True,
+                    require_text=True,
+                    input_tokens=8_000,
+                    cooldown_until=None,
+                    now=now,
+                    adapter_available=True,
+                    credential_count=1,
+                    subject_id="good",
+                ),
+                RouteCandidateInputs(
+                    supports_tools=True,
+                    supports_structured=False,
+                    supports_text=True,
+                    context_window=40_000,
+                    provider_kind="OPENAI",
+                    output_tokens=1_000,
+                    require_tools=False,
+                    require_structured=True,
+                    require_text=True,
+                    input_tokens=8_000,
+                    cooldown_until=None,
+                    now=now,
+                    adapter_available=True,
+                    credential_count=1,
+                    subject_id="weak",
+                ),
+            )
+        )
+    )
+    assert routing.ids_for("TRY") == ("good",)
+    assert routing.ids_for("SKIP") == ("weak",)
+
+    evidence = decide_evidence_routing(
+        EvidenceRoutingInputs(
+            scope=_scope(),
+            evidence=(
+                _evidence(evidence_id="support"),
+                _evidence(evidence_id="conflict", support_role="CONTRADICTS"),
+                _evidence(evidence_id="wrong", continuity="alternate"),
+            ),
+        )
+    )
+    assert evidence.ids_for("SUPPORT") == ("support",)
+    assert evidence.ids_for("CONTRADICT") == ("conflict",)
+    assert evidence.ids_for("REJECT") == ("wrong",)
+
+    audit = decide_audit_batch(
+        (
+            ProposalAuditView("keep", ("ACCEPT",), 1),
+            ProposalAuditView("hold", ("CONTRADICTED",), 1),
+        )
+    )
+    assert audit.ids_for("PROMOTE") == ("keep",)
+    assert audit.ids_for("HOLD") == ("hold",)
+
+    promotion = decide_promotion_batch(
+        (
+            PromotionInputs(
+                field_name="output",
+                field_value="40 MW",
+                audit_verdict="ACCEPT",
+                contradicting_ids=(),
+                evidence=EvidenceEligibilityInputs(
+                    scope=_scope(),
+                    supporting_ids=("e1",),
+                    contradicting_ids=(),
+                    evidence={"e1": _evidence()},
+                    field_name="output",
+                    field_value="40 MW",
+                ),
+                sources=(
+                    SourceRef("s1", "PRIMARY", "one"),
+                    SourceRef("s2", "OFFICIAL", "two"),
+                ),
+                high_impact=True,
+                subject_id="prop:output",
+            ),
+            PromotionInputs(
+                field_name="output",
+                field_value="40 MW",
+                audit_verdict="REJECT",
+                contradicting_ids=(),
+                evidence=EvidenceEligibilityInputs(
+                    scope=_scope(),
+                    supporting_ids=("e1",),
+                    contradicting_ids=(),
+                    evidence={"e1": _evidence()},
+                    field_name="output",
+                    field_value="40 MW",
+                ),
+                sources=(SourceRef("s1", "PRIMARY", "one"),),
+                high_impact=False,
+                subject_id="prop:rejected",
+            ),
+        )
+    )
+    assert promotion.ids_for("CANON") == ("prop:output",)
+    assert promotion.ids_for("REJECT") == ("prop:rejected",)
+
+    questions = decide_question_batch(frozenset({"q1", "q2"}), frozenset({"q1"}))
+    assert questions.ids_for("RESOLVED") == ("q1",)
+    assert questions.ids_for("GAP") == ("q2",)
+
+    gaps = decide_gap_batch(
+        GapLoopInputs(
+            outcome="PARTIAL",
+            unresolved_question_ids=frozenset({"q2"}),
+            rejected_at_verify=False,
+            loop_count=0,
+            max_gap_loops=1,
+        )
+    )
+    assert gaps.ids_for("RETRY") == ("q2",)
+
+    wiki = decide_wiki_selection(
+        WikiSelectionInputs(
+            pages=(
+                WikiPageView(
+                    "p1",
+                    "https://wiki.test/Old_Gate",
+                    "Old Gate",
+                    ("Old Gate",),
+                    ("history",),
+                ),
+                WikiPageView(
+                    "p2",
+                    "https://wiki.test/Unrelated",
+                    "Cookbook",
+                    ("Cookbook",),
+                    ("recipes",),
+                ),
+            ),
+            questions=(
+                WikiQuestionView(
+                    "q-gate",
+                    "What is the old gate?",
+                    ("old gate",),
+                    1,
+                    1,
+                ),
+            ),
+        )
+    )
+    assert wiki.ids_for("ACQUIRE") == ("p1",)
+    assert wiki.ids_for("SKIP") == ("p2",)

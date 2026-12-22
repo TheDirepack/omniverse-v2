@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision
+from app.kernel.decisions.base import Decision, DecisionBatch
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,6 +15,34 @@ class CompletionInputs:
     duplicate_promotions: int
     accepted_or_reused_canon: bool = True
     rejected_at_verify: bool = False
+
+
+def decide_question_batch(
+    planned_question_ids: frozenset[str],
+    resolved_question_ids: frozenset[str],
+) -> DecisionBatch:
+    decisions = []
+    for question_id in sorted(planned_question_ids):
+        resolved = question_id in resolved_question_ids
+        decisions.append(
+            Decision(
+                model="question_batch",
+                outcome="RESOLVED" if resolved else "UNRESOLVED",
+                allowed=resolved,
+                reasons=(
+                    ("ACCEPTED_EVIDENCE",) if resolved else ("NO_ACCEPTED_EVIDENCE",)
+                ),
+                subject_id=question_id,
+                destination="RESOLVED" if resolved else "GAP",
+            )
+        )
+    unresolved = tuple(item for item in decisions if item.destination == "GAP")
+    return DecisionBatch(
+        model="question_batch",
+        decisions=tuple(decisions),
+        outcome="RESOLVED" if not unresolved else "GAP",
+        reasons=("QUESTION_SELECTION_COMPLETE",),
+    )
 
 
 def decide_completion(inputs: CompletionInputs) -> Decision:
@@ -39,12 +67,14 @@ def decide_completion(inputs: CompletionInputs) -> Decision:
             outcome="PARTIAL",
             allowed=False,
             reasons=tuple(reasons),
+            destination="PARTIAL",
         )
     return Decision(
         model="completion",
         outcome="COMPLETE",
         allowed=True,
         reasons=("COMPLETION_POLICY_SATISFIED",),
+        destination="COMPLETE",
     )
 
 

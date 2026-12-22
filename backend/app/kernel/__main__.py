@@ -11,6 +11,7 @@ from app.kernel.research.ports import (
     ProposalField,
     ResearchBrief,
     ResearchScope,
+    SourceCandidate,
     StructuredProposal,
 )
 
@@ -35,16 +36,30 @@ class _DemoPorts:
     def pending_wiki_pages(self, brief: ResearchBrief) -> int:
         return 1 if brief.wiki_qualified else 0
 
-    def acquire(self, brief, questions):
+    def discover(self, brief, questions):
         del brief, questions
         return (
-            AcquiredSource(
+            SourceCandidate(
                 source_id="src-1",
                 url="https://example.test/fusion-engine",
                 source_class="PRIMARY",
                 lineage_id="primary-manual",
-                body="The fusion engine produces 40 MW.",
             ),
+        )
+
+    def acquire(self, brief, questions, candidates):
+        del brief, questions
+        bodies = {"src-1": "The fusion engine produces 40 MW."}
+        return tuple(
+            AcquiredSource(
+                source_id=candidate.source_id,
+                url=candidate.url,
+                source_class=candidate.source_class,
+                lineage_id=candidate.lineage_id,
+                body=bodies[candidate.source_id],
+                resolved_addresses=candidate.resolved_addresses,
+            )
+            for candidate in candidates
         )
 
     def extract(self, brief, questions, sources):

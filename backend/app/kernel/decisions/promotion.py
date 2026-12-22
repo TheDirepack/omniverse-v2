@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision
+from app.kernel.decisions.base import Decision, DecisionBatch
 from app.kernel.decisions.evidence import (
     EvidenceEligibilityInputs,
     decide_evidence_eligibility,
@@ -38,6 +38,7 @@ class PromotionInputs:
     high_impact: bool
     policy: SourcePolicy = SourcePolicy()
     proposal_in_target_scope: bool = True
+    subject_id: str = ""
 
 
 def decide_source_policy(
@@ -71,6 +72,29 @@ def decide_source_policy(
     )
 
 
+def decide_promotion_batch(fields: tuple[PromotionInputs, ...]) -> DecisionBatch:
+    decisions = []
+    for item in fields:
+        decision = decide_promotion(item)
+        decisions.append(
+            Decision(
+                model="promotion_batch",
+                outcome=decision.outcome,
+                allowed=decision.allowed,
+                reasons=decision.reasons,
+                subject_id=item.subject_id or item.field_name,
+                destination="CANON" if decision.allowed else "REJECT",
+            )
+        )
+    promoted = tuple(item for item in decisions if item.destination == "CANON")
+    return DecisionBatch(
+        model="promotion_batch",
+        decisions=tuple(decisions),
+        outcome="CANON" if promoted else "REJECT",
+        reasons=("PROMOTION_SELECTION_COMPLETE",),
+    )
+
+
 def decide_promotion(inputs: PromotionInputs) -> Decision:
     reasons: list[str] = []
     if not inputs.proposal_in_target_scope:
@@ -96,10 +120,14 @@ def decide_promotion(inputs: PromotionInputs) -> Decision:
             outcome="REJECT",
             allowed=False,
             reasons=unique,
+            subject_id=inputs.subject_id or inputs.field_name,
+            destination="REJECT",
         )
     return Decision(
         model="promotion",
         outcome="PROMOTE",
         allowed=True,
         reasons=("ACCEPTED_EVIDENCE_BACKED_FIELD",),
+        subject_id=inputs.subject_id or inputs.field_name,
+        destination="CANON",
     )

@@ -13,10 +13,15 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.acquisition import (
+    AcquisitionCandidate,
+    decide_acquisition_batch,
+)
+from app.kernel.decisions.audit import ProposalAuditView, decide_audit_batch
 from app.kernel.decisions.completion import (
     CompletionInputs as KernelCompletionInputs,
 )
-from app.kernel.decisions.completion import decide_completion
+from app.kernel.decisions.completion import decide_completion, decide_question_batch
 from app.kernel.decisions.completion import (
     resolve_question_ids as kernel_resolve_question_ids,
 )
@@ -26,8 +31,14 @@ from app.kernel.decisions.evidence import (
     ResearchScopeView,
     decide_evidence_eligibility,
 )
-from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_loop
-from app.kernel.decisions.promotion import SourcePolicy, SourceRef, decide_source_policy
+from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_batch
+from app.kernel.decisions.promotion import (
+    PromotionInputs,
+    SourcePolicy,
+    SourceRef,
+    decide_promotion_batch,
+    decide_source_policy,
+)
 from app.v2.acquisition import AcquisitionPolicy
 from app.v2.bootstrap import BUILTIN_POLICIES
 from app.v2.context import EvidenceItem
@@ -241,16 +252,10 @@ def resolve_question_ids(
     )
 
 
-def validate_evidence_eligibility(
-    target_scope,
-    supporting_ids: tuple[str, ...],
-    contradicting_ids: tuple[str, ...],
+def _evidence_records(
     evidence: dict[str, dict[str, Any]],
-    *,
-    field_name: str = "field",
-    field_value: Any = None,
-) -> None:
-    records = {
+) -> dict[str, EvidenceRecord]:
+    return {
         evidence_id: EvidenceRecord(
             evidence_id=evidence_id,
             support_role=str(item.get("support_role") or ""),
@@ -263,6 +268,43 @@ def validate_evidence_eligibility(
         )
         for evidence_id, item in evidence.items()
     }
+
+
+def _promotion_error_message(reasons: tuple[str, ...]) -> str:
+    if "PROPOSAL_OUT_OF_SCOPE" in reasons:
+        return "proposal scope is outside the run target"
+    for reason in reasons:
+        if reason in _EVIDENCE_REASON_MESSAGES:
+            return _EVIDENCE_REASON_MESSAGES[reason]
+    if "INELIGIBLE_SOURCE_CLASS" in reasons:
+        return "ineligible source class for promotion"
+    if "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in reasons:
+        return "high-impact field requires independent support"
+    return "evidence is not eligible support"
+
+
+def _proposal_in_target_scope(proposal: StructuredProposal, target_scope: dict) -> bool:
+    return not any(
+        (
+            sorted(proposal.scope.conditions)
+            if key == "conditions"
+            else getattr(proposal.scope, key)
+        )
+        != value
+        for key, value in target_scope.items()
+    )
+
+
+def validate_evidence_eligibility(
+    target_scope,
+    supporting_ids: tuple[str, ...],
+    contradicting_ids: tuple[str, ...],
+    evidence: dict[str, dict[str, Any]],
+    *,
+    field_name: str = "field",
+    field_value: Any = None,
+) -> None:
+    records = _evidence_records(evidence)
     decision = decide_evidence_eligibility(
         EvidenceEligibilityInputs(
             scope=ResearchScopeView(
@@ -1086,6 +1128,54 @@ class ResearchWorkflow:
             wiki_discovery_attempted=discovery_attempted,
         )
 
+    async def _snapshot_acquisition_url(
+        self, url: str
+    ) -> tuple[AcquisitionCandidate | None, str | None]:
+        snapshot = getattr(self.acquisition, "policy_snapshot", None)
+        validate = getattr(self.acquisition, "validate_url", None)
+        try:
+            if snapshot is not None:
+                return await snapshot(url, self.acquisition_policy), None
+            if validate is not None:
+                canonical = await validate(url, self.acquisition_policy)
+                return (
+                    AcquisitionCandidate(
+                        subject_id=url,
+                        url=str(canonical),
+                        resolved_addresses=("1.1.1.1",),
+                        allow_private=self.acquisition_policy.allow_private,
+                    ),
+                    None,
+                )
+            return (
+                AcquisitionCandidate(
+                    subject_id=url,
+                    url=url,
+                    resolved_addresses=("1.1.1.1",),
+                    allow_private=self.acquisition_policy.allow_private,
+                ),
+                None,
+            )
+        except Exception as error:
+            return None, type(error).__name__
+
+    async def _acquisition_placements(
+        self, urls: tuple[str, ...]
+    ) -> tuple[set[str], dict[str, str]]:
+        snapshots: list[AcquisitionCandidate] = []
+        failures: dict[str, str] = {}
+        for url in urls:
+            candidate, failure = await self._snapshot_acquisition_url(url)
+            if failure is not None:
+                failures[url] = failure
+                continue
+            assert candidate is not None
+            snapshots.append(candidate)
+        batch = decide_acquisition_batch(tuple(snapshots))
+        for blocked_id in batch.ids_for("BLOCK"):
+            failures[blocked_id] = "UrlPolicyError"
+        return set(batch.ids_for("FETCH")), failures
+
     async def _acquire(self, lease) -> dict[str, Any]:
         acquired = []
         misses = []
@@ -1093,8 +1183,14 @@ class ResearchWorkflow:
         results_by_url = {}
         failures_by_url = {}
         queue_statuses: dict[str, str] = {}
-        for lead in self._state(lease).get("leads", []):
+        leads = self._state(lease).get("leads", [])
+        unique_urls = tuple(dict.fromkeys(lead["url"] for lead in leads))
+        fetch_ids, blocked = await self._acquisition_placements(unique_urls)
+        failures_by_url.update(blocked)
+        for lead in leads:
             url = lead["url"]
+            if url not in fetch_ids:
+                failures_by_url.setdefault(url, "UrlPolicyError")
             if url not in results_by_url and url not in failures_by_url:
                 try:
                     results_by_url[url] = await self.acquisition.acquire(
@@ -1595,10 +1691,103 @@ class ResearchWorkflow:
                     )
                 )
             }
-            for raw in state.get("synthesis", {}).get("proposals", []):
-                proposal = StructuredProposal.model_validate_json(
+            proposals = tuple(
+                StructuredProposal.model_validate_json(
                     json.dumps(raw, sort_keys=True), strict=True
                 )
+                for raw in state.get("synthesis", {}).get("proposals", [])
+            )
+            evidence_records = _evidence_records(evidence)
+            source_policy_def = canon_policy["promotion_sources"]
+            promotion_policy = SourcePolicy(
+                eligible_classes=frozenset(
+                    str(item).upper()
+                    for item in source_policy_def["eligible_classes"]
+                ),
+                high_impact_min_independent=int(
+                    source_policy_def["high_impact_min_independent"]
+                ),
+            )
+            audit_batch = decide_audit_batch(
+                tuple(
+                    ProposalAuditView(
+                        proposal_id=proposal.proposal_id,
+                        field_verdicts=tuple(
+                            (
+                                decisions.get(
+                                    (
+                                        "FIELD",
+                                        f"{proposal.proposal_id}:{name}",
+                                    )
+                                )
+                                or {}
+                            ).get("verdict", "")
+                            for name in proposal.fields
+                        ),
+                        required_field_count=len(proposal.fields),
+                    )
+                    for proposal in proposals
+                )
+            )
+            promotion_inputs = []
+            for proposal in proposals:
+                in_scope = _proposal_in_target_scope(proposal, target_scope)
+                for name, links in proposal.field_evidence.items():
+                    source_rows = (
+                        session.execute(
+                            select(Source)
+                            .join(SourceRevision)
+                            .join(EvidenceFragment)
+                            .where(EvidenceFragment.id.in_(links.supporting))
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    audit_item = decisions.get(
+                        ("FIELD", f"{proposal.proposal_id}:{name}")
+                    )
+                    promotion_inputs.append(
+                        PromotionInputs(
+                            field_name=name,
+                            field_value=proposal.fields[name],
+                            audit_verdict=(
+                                str(audit_item["verdict"]) if audit_item else ""
+                            ),
+                            contradicting_ids=tuple(links.contradicting),
+                            evidence=EvidenceEligibilityInputs(
+                                scope=ResearchScopeView(
+                                    world_id=proposal.scope.world_id,
+                                    subject_ids=tuple(proposal.scope.subject_ids),
+                                    continuity=proposal.scope.continuity,
+                                    era_or_timepoint=proposal.scope.era_or_timepoint,
+                                    conditions=tuple(proposal.scope.conditions),
+                                    branch_id=proposal.scope.branch_id,
+                                ),
+                                supporting_ids=tuple(links.supporting),
+                                contradicting_ids=tuple(links.contradicting),
+                                evidence=evidence_records,
+                                field_name=name,
+                                field_value=proposal.fields[name],
+                            ),
+                            sources=tuple(
+                                SourceRef(
+                                    source_id=source.id,
+                                    source_class=source.source_class,
+                                    lineage_id=source.lineage_id,
+                                )
+                                for source in source_rows
+                            ),
+                            high_impact=name in high_impact_fields
+                            or bool(links.contradicting),
+                            policy=promotion_policy,
+                            proposal_in_target_scope=in_scope,
+                            subject_id=f"{proposal.proposal_id}:{name}",
+                        )
+                    )
+            promotion_batch = decide_promotion_batch(tuple(promotion_inputs))
+            promotion_by_id = promotion_batch.by_subject()
+            audit_promote_ids = set(audit_batch.ids_for("PROMOTE"))
+            for proposal in proposals:
                 proposal_record_id = _scoped_model_id(
                     "proposal", workspace.id, proposal.proposal_id
                 )
@@ -1606,66 +1795,35 @@ class ResearchWorkflow:
                     decisions.get(("FIELD", f"{proposal.proposal_id}:{name}"))
                     for name in proposal.fields
                 ]
+                no_contradicting = all(
+                    not proposal.field_evidence[name].contradicting
+                    for name in proposal.fields
+                )
+                field_ids = tuple(
+                    f"{proposal.proposal_id}:{name}" for name in proposal.fields
+                )
                 fully_accepted = (
-                    bool(material)
+                    proposal.proposal_id in audit_promote_ids
+                    and no_contradicting
+                    and bool(field_ids)
                     and all(
-                        item and item["verdict"] == AuditVerdict.ACCEPT.value
-                        for item in material
-                    )
-                    and all(
-                        not proposal.field_evidence[name].contradicting
-                        for name in proposal.fields
+                        promotion_by_id[field_id].destination == "CANON"
+                        for field_id in field_ids
                     )
                 )
                 eligibility_error = None
-                if fully_accepted:
-                    try:
-                        if any(
-                            (
-                                sorted(proposal.scope.conditions)
-                                if key == "conditions"
-                                else getattr(proposal.scope, key)
-                            ) != value
-                            for key, value in target_scope.items()
-                        ):
-                            raise EvidenceEligibilityError(  # noqa: TRY301
-                                "proposal scope is outside the run target"
+                if (
+                    proposal.proposal_id in audit_promote_ids
+                    and no_contradicting
+                    and not fully_accepted
+                ):
+                    for field_id in field_ids:
+                        decision = promotion_by_id[field_id]
+                        if decision.destination == "REJECT":
+                            eligibility_error = _promotion_error_message(
+                                decision.reasons
                             )
-                        for name, links in proposal.field_evidence.items():
-                            validate_evidence_eligibility(
-                                proposal.scope,
-                                links.supporting,
-                                links.contradicting,
-                                evidence,
-                                field_name=name,
-                                field_value=proposal.fields[name],
-                            )
-                            source_rows = (
-                                session.execute(
-                                    select(Source)
-                                    .join(SourceRevision)
-                                    .join(EvidenceFragment)
-                                    .where(EvidenceFragment.id.in_(links.supporting))
-                                )
-                                .scalars()
-                                .all()
-                            )
-                            validate_promotion_source_policy(
-                                tuple(
-                                    {
-                                        "source_id": source.id,
-                                        "source_class": source.source_class,
-                                        "lineage_id": source.lineage_id,
-                                    }
-                                    for source in source_rows
-                                ),
-                                high_impact=name in high_impact_fields
-                                or bool(links.contradicting),
-                                policy=canon_policy,
-                            )
-                    except EvidenceEligibilityError as error:
-                        fully_accepted = False
-                        eligibility_error = str(error)
+                            break
                 proposal_record = session.get(
                     MaterialProposalRecord, proposal_record_id
                 )
@@ -2202,6 +2360,11 @@ class ResearchWorkflow:
             state.get("question_fragment_ids", {}),
             accepted_fragment_ids,
         )
+        question_batch = decide_question_batch(
+            frozenset(planned_question_ids),
+            frozenset(resolved_question_ids),
+        )
+        resolved_question_ids = set(question_batch.ids_for("RESOLVED"))
         promotion_counts = {
             proposal_id: promotion_rows.count(proposal_id)
             for proposal_id in set(promotion_rows)
@@ -2242,7 +2405,7 @@ class ResearchWorkflow:
             )
         loop_count = int(state.get("loop_count", 0))
         unresolved_question_ids = planned_question_ids - resolved_question_ids
-        gap_decision = decide_gap_loop(
+        gap_batch = decide_gap_batch(
             GapLoopInputs(
                 outcome=outcome.value,
                 unresolved_question_ids=frozenset(unresolved_question_ids),
@@ -2251,7 +2414,7 @@ class ResearchWorkflow:
                 max_gap_loops=self.max_gap_loops,
             )
         )
-        if gap_decision.outcome == "CONTINUE":
+        if gap_batch.outcome == "CONTINUE":
             next_loop = loop_count + 1
             for kind in list(StepKind)[1:]:
                 self.kernel.append_step(

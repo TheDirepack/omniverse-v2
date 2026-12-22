@@ -33,6 +33,17 @@ class PlannedQuestion:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceCandidate:
+    """A discovered URL snapshot. Fetching the body is a later port call."""
+
+    source_id: str
+    url: str
+    source_class: str
+    lineage_id: str | None
+    resolved_addresses: tuple[str, ...] = ("1.1.1.1",)
+
+
+@dataclass(frozen=True, slots=True)
 class AcquiredSource:
     source_id: str
     url: str
@@ -90,8 +101,15 @@ class ResearchPorts(Protocol):
 
     def pending_wiki_pages(self, brief: ResearchBrief) -> int: ...
 
-    def acquire(
+    def discover(
         self, brief: ResearchBrief, questions: tuple[PlannedQuestion, ...]
+    ) -> tuple[SourceCandidate, ...]: ...
+
+    def acquire(
+        self,
+        brief: ResearchBrief,
+        questions: tuple[PlannedQuestion, ...],
+        candidates: tuple[SourceCandidate, ...],
     ) -> tuple[AcquiredSource, ...]: ...
 
     def extract(

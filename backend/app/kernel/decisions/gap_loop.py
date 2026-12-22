@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision
+from app.kernel.decisions.base import Decision, DecisionBatch
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,6 +15,38 @@ class GapLoopInputs:
     cancelled: bool = False
     budget_exhausted: bool = False
     new_evidence_this_loop: bool = True
+
+
+def decide_gap_batch(inputs: GapLoopInputs) -> DecisionBatch:
+    loop = decide_gap_loop(inputs)
+    decisions = [
+        Decision(
+            model="gap_batch",
+            outcome=loop.outcome,
+            allowed=loop.allowed,
+            reasons=loop.reasons,
+            subject_id="run",
+            destination=loop.outcome,
+        )
+    ]
+    question_destination = "RETRY" if loop.outcome == "CONTINUE" else "UNKNOWN"
+    decisions.extend(
+        Decision(
+            model="gap_batch",
+            outcome=question_destination,
+            allowed=loop.outcome == "CONTINUE",
+            reasons=loop.reasons,
+            subject_id=question_id,
+            destination=question_destination,
+        )
+        for question_id in sorted(inputs.unresolved_question_ids)
+    )
+    return DecisionBatch(
+        model="gap_batch",
+        decisions=tuple(decisions),
+        outcome=loop.outcome,
+        reasons=loop.reasons,
+    )
 
 
 def decide_gap_loop(inputs: GapLoopInputs) -> Decision:
@@ -57,6 +89,7 @@ def decide_gap_loop(inputs: GapLoopInputs) -> Decision:
             outcome="CONTINUE",
             allowed=True,
             reasons=("ACTIONABLE_GAPS_REMAIN",),
+            destination="CONTINUE",
         )
     if actionable:
         return Decision(

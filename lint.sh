@@ -35,7 +35,7 @@ if [ ! -f "$RUFF" ]; then
 fi
 
 info "Ruff: checking the V2 release target..."
-"$RUFF" check "$BASE_DIR/backend/app/v2" "$BASE_DIR/backend/tests_v2"
+"$RUFF" check "$BASE_DIR/backend/app/v2" "$BASE_DIR/backend/app/kernel" "$BASE_DIR/backend/tests_v2"
 
 if [[ "$*" == *"--strict"* ]]; then
     echo ""

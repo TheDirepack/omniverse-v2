@@ -13,6 +13,21 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.completion import (
+    CompletionInputs as KernelCompletionInputs,
+)
+from app.kernel.decisions.completion import decide_completion
+from app.kernel.decisions.completion import (
+    resolve_question_ids as kernel_resolve_question_ids,
+)
+from app.kernel.decisions.evidence import (
+    EvidenceEligibilityInputs,
+    EvidenceRecord,
+    ResearchScopeView,
+    decide_evidence_eligibility,
+)
+from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_loop
+from app.kernel.decisions.promotion import SourcePolicy, SourceRef, decide_source_policy
 from app.v2.acquisition import AcquisitionPolicy
 from app.v2.bootstrap import BUILTIN_POLICIES
 from app.v2.context import EvidenceItem
@@ -124,6 +139,23 @@ class AgentOutputError(ValueError):
     pass
 
 
+_EVIDENCE_REASON_MESSAGES = {
+    "UNKNOWN_EVIDENCE": "proposal references unknown evidence",
+    "QUALIFIER_MUST_PRESERVE_LIMITATION": (
+        "qualifier evidence must preserve its limitation"
+    ),
+    "QUALIFIER_REQUIRES_VALUE": "qualifier evidence requires a preserved value",
+    "INELIGIBLE_SUPPORT_ROLE": "evidence is not eligible support",
+    "WORLD_OUT_OF_SCOPE": "evidence world is out of scope",
+    "CONTINUITY_OUT_OF_SCOPE": "evidence continuity is out of scope",
+    "ERA_OUT_OF_SCOPE": "evidence era is out of scope",
+    "BRANCH_OUT_OF_SCOPE": "evidence branch is out of scope",
+    "CONDITIONS_OUT_OF_SCOPE": "evidence conditions is out of scope",
+    "SUBJECT_OUT_OF_SCOPE": "evidence subject is out of scope",
+    "CONTRADICTION_ROLE_MISMATCH": "contradicting link has the wrong role",
+}
+
+
 def validate_promotion_source_policy(
     sources: tuple[dict[str, Any], ...],
     *,
@@ -137,18 +169,28 @@ def validate_promotion_source_policy(
         ).definition_json
     )
     source_policy = canon["promotion_sources"]
-    eligible = set(source_policy["eligible_classes"])
-    if any(
-        str(source.get("source_class", "SECONDARY")).upper() not in eligible
-        for source in sources
-    ):
+    decision = decide_source_policy(
+        tuple(
+            SourceRef(
+                source_id=str(source.get("source_id") or ""),
+                source_class=str(source.get("source_class", "SECONDARY")),
+                lineage_id=source.get("lineage_id"),
+            )
+            for source in sources
+        ),
+        high_impact=high_impact,
+        policy=SourcePolicy(
+            eligible_classes=frozenset(
+                str(item).upper() for item in source_policy["eligible_classes"]
+            ),
+            high_impact_min_independent=int(
+                source_policy["high_impact_min_independent"]
+            ),
+        ),
+    )
+    if "INELIGIBLE_SOURCE_CLASS" in decision.reasons:
         raise EvidenceEligibilityError("ineligible source class for promotion")
-    independent = {
-        source.get("lineage_id") or source.get("source_id") for source in sources
-    }
-    if high_impact and len(independent) < int(
-        source_policy["high_impact_min_independent"]
-    ):
+    if "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in decision.reasons:
         raise EvidenceEligibilityError("high-impact field requires independent support")
 
 
@@ -169,19 +211,23 @@ class CompletionResult:
 
 
 def evaluate_completion(inputs: CompletionInputs) -> CompletionResult:
-    reasons: list[str] = []
-    if inputs.provenance_rate != 1.0:
-        reasons.append("PROVENANCE_BELOW_1.0")
-    if inputs.planned_question_ids - inputs.resolved_question_ids:
-        reasons.append("PLANNED_QUESTIONS_UNRESOLVED")
-    if inputs.unresolved_invalidating_conflicts:
-        reasons.append("INVALIDATING_CONFLICTS_OPEN")
-    if inputs.unresolved_audit_decisions:
-        reasons.append("AUDIT_DECISIONS_UNRESOLVED")
-    if inputs.duplicate_promotions:
-        reasons.append("DUPLICATE_PROMOTIONS")
+    decision = decide_completion(
+        KernelCompletionInputs(
+            planned_question_ids=inputs.planned_question_ids,
+            resolved_question_ids=inputs.resolved_question_ids,
+            provenance_rate=inputs.provenance_rate,
+            unresolved_invalidating_conflicts=inputs.unresolved_invalidating_conflicts,
+            unresolved_audit_decisions=inputs.unresolved_audit_decisions,
+            duplicate_promotions=inputs.duplicate_promotions,
+        )
+    )
+    reasons = tuple(
+        reason
+        for reason in decision.reasons
+        if reason != "COMPLETION_POLICY_SATISFIED"
+    )
     return CompletionResult(
-        RunOutcome.COMPLETE if not reasons else RunOutcome.PARTIAL, tuple(reasons)
+        RunOutcome.COMPLETE if decision.allowed else RunOutcome.PARTIAL, reasons
     )
 
 
@@ -190,11 +236,9 @@ def resolve_question_ids(
     question_fragment_ids: dict[str, list[str]],
     accepted_fragment_ids: set[str],
 ) -> set[str]:
-    return {
-        question_id
-        for question_id in planned_question_ids
-        if set(question_fragment_ids.get(question_id, ())) & accepted_fragment_ids
-    }
+    return kernel_resolve_question_ids(
+        planned_question_ids, question_fragment_ids, accepted_fragment_ids
+    )
 
 
 def validate_evidence_eligibility(
@@ -206,42 +250,42 @@ def validate_evidence_eligibility(
     field_name: str = "field",
     field_value: Any = None,
 ) -> None:
-    all_ids = {*supporting_ids, *contradicting_ids}
-    unknown = all_ids - evidence.keys()
-    if unknown:
-        raise EvidenceEligibilityError("proposal references unknown evidence")
-    qualifying_fields = {"qualifier", "limitation", "limits", "conditions"}
-    for evidence_id in supporting_ids:
-        item = evidence[evidence_id]
-        role = item.get("support_role")
-        if role == "QUALIFIES" and field_name not in qualifying_fields:
-            raise EvidenceEligibilityError(
-                "qualifier evidence must preserve its limitation"
-            )
-        if role == "QUALIFIES" and field_value in (None, "", (), []):
-            raise EvidenceEligibilityError(
-                "qualifier evidence requires a preserved value"
-            )
-        if role not in {"SUPPORTS", "QUALIFIES"}:
-            raise EvidenceEligibilityError("evidence is not eligible support")
-        checks = {
-            "world": (item.get("world_id"), target_scope.world_id),
-            "continuity": (item.get("continuity"), target_scope.continuity),
-            "era": (item.get("era_or_timepoint"), target_scope.era_or_timepoint),
-            "branch": (item.get("branch_id"), target_scope.branch_id),
-            "conditions": (
-                sorted(item.get("conditions", ())),
-                sorted(target_scope.conditions),
+    records = {
+        evidence_id: EvidenceRecord(
+            evidence_id=evidence_id,
+            support_role=str(item.get("support_role") or ""),
+            world_id=str(item.get("world_id") or ""),
+            subject_ids=tuple(item.get("subject_ids", ())),
+            continuity=str(item.get("continuity") or ""),
+            era_or_timepoint=str(item.get("era_or_timepoint") or ""),
+            branch_id=item.get("branch_id"),
+            conditions=tuple(item.get("conditions", ())),
+        )
+        for evidence_id, item in evidence.items()
+    }
+    decision = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=ResearchScopeView(
+                world_id=target_scope.world_id,
+                subject_ids=tuple(target_scope.subject_ids),
+                continuity=target_scope.continuity,
+                era_or_timepoint=target_scope.era_or_timepoint,
+                conditions=tuple(target_scope.conditions),
+                branch_id=target_scope.branch_id,
             ),
-        }
-        for label, (actual, expected) in checks.items():
-            if actual != expected:
-                raise EvidenceEligibilityError(f"evidence {label} is out of scope")
-        if not set(target_scope.subject_ids) & set(item.get("subject_ids", ())):
-            raise EvidenceEligibilityError("evidence subject is out of scope")
-    for evidence_id in contradicting_ids:
-        if evidence[evidence_id].get("support_role") != "CONTRADICTS":
-            raise EvidenceEligibilityError("contradicting link has the wrong role")
+            supporting_ids=supporting_ids,
+            contradicting_ids=contradicting_ids,
+            evidence=records,
+            field_name=field_name,
+            field_value=field_value,
+        )
+    )
+    if decision.allowed:
+        return
+    reason = decision.reasons[0]
+    raise EvidenceEligibilityError(
+        _EVIDENCE_REASON_MESSAGES.get(reason, "evidence is not eligible support")
+    )
 
 
 def validate_relationship_graph(
@@ -2198,12 +2242,16 @@ class ResearchWorkflow:
             )
         loop_count = int(state.get("loop_count", 0))
         unresolved_question_ids = planned_question_ids - resolved_question_ids
-        actionable = bool(unresolved_question_ids) or bool(rejected_at_verify)
-        if (
-            outcome is RunOutcome.PARTIAL
-            and actionable
-            and loop_count < self.max_gap_loops
-        ):
+        gap_decision = decide_gap_loop(
+            GapLoopInputs(
+                outcome=outcome.value,
+                unresolved_question_ids=frozenset(unresolved_question_ids),
+                rejected_at_verify=bool(rejected_at_verify),
+                loop_count=loop_count,
+                max_gap_loops=self.max_gap_loops,
+            )
+        )
+        if gap_decision.outcome == "CONTINUE":
             next_loop = loop_count + 1
             for kind in list(StepKind)[1:]:
                 self.kernel.append_step(

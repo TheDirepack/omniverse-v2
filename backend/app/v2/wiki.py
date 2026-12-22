@@ -21,6 +21,10 @@ from defusedxml.common import DefusedXmlException
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.source_strategy import (
+    SourceStrategyInputs,
+    decide_source_strategy,
+)
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
 
@@ -573,7 +577,15 @@ class WikiResearchFoundation:
                     WikiPageQueue.status.not_in(_TERMINAL_QUEUE_STATUSES),
                 )
             )
-            return bool(pending)
+            decision = decide_source_strategy(
+                SourceStrategyInputs(
+                    wiki_qualified=True,
+                    pending_wiki_pages=int(pending or 0),
+                    wiki_discovery_attempted=True,
+                    external_recovery_allowed=True,
+                )
+            )
+            return "DEFER_EXTERNAL_WORK" in decision.reasons
 
     def approved_inventory(
         self, profile_id: str | None, *, limit: int = 50

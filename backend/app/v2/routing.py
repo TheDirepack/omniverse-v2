@@ -11,6 +11,8 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.routing import RouteCandidateInputs, decide_route_candidate
+from app.kernel.decisions.routing import effective_input_window as kernel_input_window
 from app.v2.credentials import CredentialService
 from app.v2.logging import redact
 from app.v2.models import (
@@ -58,11 +60,7 @@ class ResponseValidator(Protocol):
 def effective_input_window(
     provider_kind: str, context_window: int, output_tokens: int
 ) -> int:
-    # Gemini and OpenAI both advertise combined input/output windows. Keeping this
-    # branch explicit prevents compatible providers from silently changing semantics.
-    if provider_kind in {"GEMINI", "OPENAI", "OPENAI_COMPATIBLE", "OPENROUTER"}:
-        return max(0, context_window - output_tokens)
-    return context_window
+    return kernel_input_window(provider_kind, context_window, output_tokens)
 
 
 class ProviderRouter:
@@ -349,109 +347,49 @@ class ProviderRouter:
             credential_refs,
         ) in snapshots:
             candidate_retryable: ProviderError | None = None
-            if (
-                candidate_id,
-                provider_model_id,
-            ) in unavailable_candidate_executions:
-                self._log(
-                    "route.candidate.skipped",
-                    "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "provider_model_id": provider_model_id,
-                        "reason": "STRUCTURED_OUTPUT_INVALID",
-                    },
-                    **correlation,
-                )
-                continue
-            if requirements.tools and not supports_tools:
-                self._log(
-                    "route.candidate.skipped",
-                    "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "reason": "TOOLS_UNSUPPORTED",
-                    },
-                    **correlation,
-                )
-                continue
-            if requirements.structured and not supports_structured:
-                self._log(
-                    "route.candidate.skipped",
-                    "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "reason": "STRUCTURED_UNSUPPORTED",
-                    },
-                    **correlation,
-                )
-                continue
-            if requirements.text and not supports_text:
-                self._log(
-                    "route.candidate.skipped",
-                    "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "reason": "TEXT_UNSUPPORTED",
-                    },
-                    **correlation,
-                )
-                continue
             output = (
                 requirements.output_tokens
                 or request.max_output_tokens
                 or output_limit
                 or 0
             )
-            if (
-                context_window is None
-                or effective_input_window(provider_kind, context_window, output)
-                < requirements.input_tokens
-            ):
-                self._log(
-                    "route.candidate.skipped",
-                    "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "reason": "CONTEXT_WINDOW",
-                    },
-                    **correlation,
-                )
-                continue
-            if not self._active(candidate_cooldown, now):
-                self._log(
-                    "route.candidate.skipped",
-                    "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "reason": "CANDIDATE_COOLDOWN",
-                    },
-                    **correlation,
-                )
-                continue
             adapter = self.adapters.get(provider_id)
-            if adapter is None:
+            route_decision = decide_route_candidate(
+                RouteCandidateInputs(
+                    supports_tools=bool(supports_tools),
+                    supports_structured=bool(supports_structured),
+                    supports_text=bool(supports_text),
+                    context_window=context_window,
+                    provider_kind=provider_kind,
+                    output_tokens=int(output),
+                    require_tools=requirements.tools,
+                    require_structured=requirements.structured,
+                    require_text=requirements.text,
+                    input_tokens=requirements.input_tokens,
+                    cooldown_until=candidate_cooldown,
+                    now=now,
+                    adapter_available=adapter is not None,
+                    structured_output_invalid=(
+                        candidate_id,
+                        provider_model_id,
+                    )
+                    in unavailable_candidate_executions,
+                    credential_count=1,
+                )
+            )
+            if not route_decision.allowed:
+                skip_data = {
+                    "candidate_id": candidate_id,
+                    "provider_id": provider_id,
+                    "model_id": model_name,
+                    "reason": route_decision.reasons[0],
+                }
+                if route_decision.reasons[0] == "STRUCTURED_OUTPUT_INVALID":
+                    skip_data["provider_model_id"] = provider_model_id
                 self._log(
                     "route.candidate.skipped",
                     "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "reason": "ADAPTER_UNAVAILABLE",
-                    },
+                    data=skip_data,
                     **correlation,
                 )
                 continue

@@ -296,7 +296,7 @@ class ImageOcrAdapter:
     def __init__(
         self,
         *,
-        executable: str | None | object = ...,
+        executable: str | object | None = ...,
         max_bytes: int = 10_000_000,
         max_pixels: int = 25_000_000,
         timeout_seconds: float = 15.0,

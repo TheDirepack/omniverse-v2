@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.kernel.decisions.acquisition import (
+    AcquisitionUrlInputs,
+    decide_acquisition_url,
+)
+from app.kernel.decisions.audit import AuditAggregationInputs, decide_audit_aggregation
+from app.kernel.decisions.completion import CompletionInputs, decide_completion
+from app.kernel.decisions.evidence import (
+    EvidenceEligibilityInputs,
+    EvidenceRecord,
+    ResearchScopeView,
+    decide_evidence_eligibility,
+)
+from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_loop
+from app.kernel.decisions.promotion import (
+    PromotionInputs,
+    SourceRef,
+    decide_promotion,
+    decide_source_policy,
+)
+from app.kernel.decisions.routing import RouteCandidateInputs, decide_route_candidate
+from app.kernel.decisions.run_transition import decide_run_transition, legal_transition
+from app.kernel.decisions.source_strategy import (
+    SourceStrategyInputs,
+    decide_source_strategy,
+)
+
+
+def _scope() -> ResearchScopeView:
+    return ResearchScopeView(
+        world_id="w1",
+        subject_ids=("subject",),
+        continuity="prime",
+        era_or_timepoint="era-1",
+        conditions=("prototype",),
+        branch_id="main",
+    )
+
+
+def _evidence(**overrides: object) -> EvidenceRecord:
+    payload = {
+        "evidence_id": "e1",
+        "support_role": "SUPPORTS",
+        "world_id": "w1",
+        "subject_ids": ("subject",),
+        "continuity": "prime",
+        "era_or_timepoint": "era-1",
+        "branch_id": "main",
+        "conditions": ("prototype",),
+    }
+    payload.update(overrides)
+    return EvidenceRecord(**payload)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_run_transition_rejects_terminal_and_illegal_moves() -> None:
+    assert legal_transition("PENDING", "RUNNING")
+    assert decide_run_transition("RUNNING", "SUCCEEDED").allowed
+    rejected = decide_run_transition("SUCCEEDED", "RUNNING")
+    assert not rejected.allowed
+    assert rejected.reasons == ("TERMINAL_STATUS",)
+    assert not decide_run_transition("PENDING", "SUCCEEDED").allowed
+
+
+@pytest.mark.unit
+def test_evidence_eligibility_requires_scope_and_support_role() -> None:
+    eligible = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": _evidence()},
+        )
+    )
+    assert eligible.allowed
+    contradicted = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": _evidence(support_role="CONTRADICTS")},
+        )
+    )
+    assert "INELIGIBLE_SUPPORT_ROLE" in contradicted.reasons
+    wrong_scope = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": _evidence(continuity="alternate")},
+        )
+    )
+    assert "CONTINUITY_OUT_OF_SCOPE" in wrong_scope.reasons
+
+
+@pytest.mark.unit
+def test_qualifier_support_requires_preserved_limitation_field() -> None:
+    record = _evidence(support_role="QUALIFIES")
+    accepted = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": record},
+            field_name="qualifier",
+            field_value="prototype",
+        )
+    )
+    assert accepted.allowed
+    rejected = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": record},
+            field_name="effect",
+            field_value="bends spacetime",
+        )
+    )
+    assert "QUALIFIER_MUST_PRESERVE_LIMITATION" in rejected.reasons
+
+
+@pytest.mark.unit
+def test_source_policy_and_promotion_require_independent_high_impact_support() -> None:
+    rejected = decide_source_policy(
+        (
+            SourceRef("s1", "PRIMARY", "same"),
+            SourceRef("s2", "SECONDARY", "same"),
+        ),
+        high_impact=True,
+    )
+    assert not rejected.allowed
+    promotion = decide_promotion(
+        PromotionInputs(
+            field_name="output",
+            field_value="40 MW",
+            audit_verdict="ACCEPT",
+            contradicting_ids=(),
+            evidence=EvidenceEligibilityInputs(
+                scope=_scope(),
+                supporting_ids=("e1",),
+                contradicting_ids=(),
+                evidence={"e1": _evidence()},
+                field_name="output",
+                field_value="40 MW",
+            ),
+            sources=(SourceRef("s1", "PRIMARY", "one"),),
+            high_impact=True,
+        )
+    )
+    assert not promotion.allowed
+    assert "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in promotion.reasons
+
+
+@pytest.mark.unit
+def test_completion_requires_resolved_questions_and_provenance() -> None:
+    complete = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset({"q1", "q2"}),
+            resolved_question_ids=frozenset({"q1", "q2"}),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+        )
+    )
+    assert complete.outcome == "COMPLETE"
+    partial = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset({"q1", "q2"}),
+            resolved_question_ids=frozenset({"q1"}),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+        )
+    )
+    assert partial.outcome == "PARTIAL"
+    assert partial.reasons == ("PLANNED_QUESTIONS_UNRESOLVED",)
+
+
+@pytest.mark.unit
+def test_audit_aggregation_uses_worst_field_verdict() -> None:
+    accepted = decide_audit_aggregation(
+        AuditAggregationInputs(
+            field_verdicts=("ACCEPT", "ACCEPT"), required_field_count=2
+        )
+    )
+    assert accepted.outcome == "ACCEPT"
+    contradicted = decide_audit_aggregation(
+        AuditAggregationInputs(
+            field_verdicts=("ACCEPT", "CONTRADICTED"), required_field_count=2
+        )
+    )
+    assert contradicted.outcome == "CONTRADICTED"
+    missing = decide_audit_aggregation(
+        AuditAggregationInputs(field_verdicts=("ACCEPT",), required_field_count=2)
+    )
+    assert missing.reasons == ("MISSING_FIELD_VERDICTS",)
+
+
+@pytest.mark.unit
+def test_source_strategy_prefers_wiki_and_can_block_external_recovery() -> None:
+    pending = decide_source_strategy(
+        SourceStrategyInputs(
+            wiki_qualified=True,
+            pending_wiki_pages=2,
+            wiki_discovery_attempted=True,
+            external_recovery_allowed=True,
+        )
+    )
+    assert pending.outcome == "USE_WIKI_INVENTORY"
+    discover = decide_source_strategy(
+        SourceStrategyInputs(
+            wiki_qualified=False,
+            pending_wiki_pages=0,
+            wiki_discovery_attempted=False,
+            external_recovery_allowed=True,
+        )
+    )
+    assert discover.outcome == "DISCOVER_WIKI"
+    blocked = decide_source_strategy(
+        SourceStrategyInputs(
+            wiki_qualified=True,
+            pending_wiki_pages=0,
+            wiki_discovery_attempted=True,
+            external_recovery_allowed=False,
+        )
+    )
+    assert blocked.outcome == "STOP_WIKI_ONLY"
+
+
+@pytest.mark.unit
+def test_route_candidate_skips_capability_window_and_cooldown_failures() -> None:
+    now = datetime.now(timezone.utc)
+    eligible = decide_route_candidate(
+        RouteCandidateInputs(
+            supports_tools=True,
+            supports_structured=True,
+            supports_text=True,
+            context_window=40_000,
+            provider_kind="OPENAI",
+            output_tokens=1_000,
+            require_tools=False,
+            require_structured=True,
+            require_text=True,
+            input_tokens=8_000,
+            cooldown_until=None,
+            now=now,
+            adapter_available=True,
+            credential_count=1,
+        )
+    )
+    assert eligible.allowed
+    cooled = decide_route_candidate(
+        RouteCandidateInputs(
+            supports_tools=True,
+            supports_structured=True,
+            supports_text=True,
+            context_window=40_000,
+            provider_kind="OPENAI",
+            output_tokens=1_000,
+            require_tools=False,
+            require_structured=True,
+            require_text=True,
+            input_tokens=8_000,
+            cooldown_until=now + timedelta(minutes=5),
+            now=now,
+            adapter_available=True,
+            credential_count=1,
+        )
+    )
+    assert cooled.reasons == ("CANDIDATE_COOLDOWN",)
+    too_small = decide_route_candidate(
+        RouteCandidateInputs(
+            supports_tools=True,
+            supports_structured=True,
+            supports_text=True,
+            context_window=4_000,
+            provider_kind="OPENAI",
+            output_tokens=1_000,
+            require_tools=False,
+            require_structured=True,
+            require_text=True,
+            input_tokens=8_000,
+            cooldown_until=None,
+            now=now,
+            adapter_available=True,
+            credential_count=1,
+        )
+    )
+    assert too_small.reasons == ("CONTEXT_WINDOW",)
+
+
+@pytest.mark.unit
+def test_gap_loop_continues_only_while_actionable_and_under_limit() -> None:
+    cont = decide_gap_loop(
+        GapLoopInputs(
+            outcome="PARTIAL",
+            unresolved_question_ids=frozenset({"q2"}),
+            rejected_at_verify=False,
+            loop_count=0,
+            max_gap_loops=1,
+        )
+    )
+    assert cont.outcome == "CONTINUE"
+    limited = decide_gap_loop(
+        GapLoopInputs(
+            outcome="PARTIAL",
+            unresolved_question_ids=frozenset({"q2"}),
+            rejected_at_verify=False,
+            loop_count=1,
+            max_gap_loops=1,
+        )
+    )
+    assert limited.outcome == "RECORD_UNKNOWNS"
+
+
+@pytest.mark.unit
+def test_acquisition_url_blocks_private_and_non_http_targets() -> None:
+    allowed = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="https://example.test/page", resolved_addresses=("1.1.1.1",)
+        )
+    )
+    assert allowed.allowed
+    blocked = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="http://127.0.0.1/secret", resolved_addresses=("127.0.0.1",)
+        )
+    )
+    assert blocked.reasons == ("NON_PUBLIC_ADDRESS",)
+    scheme = decide_acquisition_url(AcquisitionUrlInputs(url="file:///etc/passwd"))
+    assert scheme.reasons == ("SCHEME_NOT_ALLOWED",)

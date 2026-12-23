@@ -128,26 +128,34 @@ def parse_classification(
 
 
 def parse_entailment(payload: dict[str, Any]) -> EntailmentScore:
-    classification = parse_classification(payload, _ENTAILMENT_LABELS)
-    mapped = {label.upper(): score for label, score in classification.scores}
-    entailment = float(
-        payload.get("entailment", mapped.get("ENTAILMENT", 0.0))
+    raw_scores = payload.get("scores") or payload.get("labels") or {}
+    if isinstance(raw_scores, list):
+        raw_scores = {
+            str(item.get("label", item.get("name", ""))).upper(): item.get("score")
+            for item in raw_scores
+            if isinstance(item, dict)
+        }
+    if not isinstance(raw_scores, dict):
+        raise DecisionModelError("invalid entailment scores")
+    mapped = {str(key).upper(): value for key, value in raw_scores.items()}
+    scores = {}
+    for label in _ENTAILMENT_LABELS:
+        raw = payload.get(label.lower(), mapped.get(label))
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise DecisionModelError("missing or invalid entailment score")
+        score = float(raw)
+        if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            raise DecisionModelError("entailment score outside probability range")
+        scores[label] = score
+    top = max(scores.values())
+    winners = [label for label, score in scores.items() if score == top]
+    label = winners[0] if len(winners) == 1 else "NEUTRAL"
+    supplied = payload.get("label") or payload.get("prediction")
+    if supplied is not None and str(supplied).upper() not in winners:
+        raise DecisionModelError("entailment label disagrees with scores")
+    return EntailmentScore(
+        label, scores["ENTAILMENT"], scores["CONTRADICTION"], scores["NEUTRAL"]
     )
-    contradiction = float(
-        payload.get("contradiction", mapped.get("CONTRADICTION", 0.0))
-    )
-    neutral = float(payload.get("neutral", mapped.get("NEUTRAL", 0.0)))
-    label = str(payload.get("label") or classification.label or "NEUTRAL").upper()
-    if label not in _ENTAILMENT_LABELS:
-        label = max(
-            (
-                ("ENTAILMENT", entailment),
-                ("CONTRADICTION", contradiction),
-                ("NEUTRAL", neutral),
-            ),
-            key=lambda item: item[1],
-        )[0]
-    return EntailmentScore(label, entailment, contradiction, neutral)
 
 
 class _HttpDecisionAdapter:

@@ -468,6 +468,8 @@ def _raise_for_acquisition_decision(decision) -> None:
         raise UrlPolicyError("resolver returned an invalid address")
     if reason in {"NON_PUBLIC_ADDRESS", "LOOPBACK_HOST"}:
         raise UrlPolicyError("URL resolves to a non-public address")
+    if reason == "DNS_UNRESOLVED":
+        raise UrlPolicyError("host did not resolve")
     raise UrlPolicyError("URL must be an absolute http/https URL without credentials")
 
 

@@ -39,6 +39,10 @@ from app.kernel.decisions.promotion import (
     decide_promotion_batch,
     decide_source_policy,
 )
+from app.kernel.decisions.source_strategy import (
+    SourceStrategyInputs,
+    decide_source_strategy,
+)
 from app.v2.acquisition import AcquisitionPolicy
 from app.v2.bootstrap import BUILTIN_POLICIES
 from app.v2.context import EvidenceItem
@@ -199,6 +203,10 @@ def validate_promotion_source_policy(
             ),
         ),
     )
+    if "NO_SUPPORTING_SOURCES" in decision.reasons:
+        raise EvidenceEligibilityError("promotion requires supporting sources")
+    if "UNRESOLVED_SOURCE" in decision.reasons:
+        raise EvidenceEligibilityError("promotion cites an unresolved source")
     if "INELIGIBLE_SOURCE_CLASS" in decision.reasons:
         raise EvidenceEligibilityError("ineligible source class for promotion")
     if "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in decision.reasons:
@@ -213,6 +221,8 @@ class CompletionInputs:
     unresolved_invalidating_conflicts: int
     unresolved_audit_decisions: int
     duplicate_promotions: int
+    accepted_or_reused_canon: bool = False
+    rejected_at_verify: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +240,8 @@ def evaluate_completion(inputs: CompletionInputs) -> CompletionResult:
             unresolved_invalidating_conflicts=inputs.unresolved_invalidating_conflicts,
             unresolved_audit_decisions=inputs.unresolved_audit_decisions,
             duplicate_promotions=inputs.duplicate_promotions,
+            accepted_or_reused_canon=inputs.accepted_or_reused_canon,
+            rejected_at_verify=inputs.rejected_at_verify,
         )
     )
     reasons = tuple(
@@ -276,6 +288,10 @@ def _promotion_error_message(reasons: tuple[str, ...]) -> str:
     for reason in reasons:
         if reason in _EVIDENCE_REASON_MESSAGES:
             return _EVIDENCE_REASON_MESSAGES[reason]
+    if "NO_SUPPORTING_SOURCES" in reasons:
+        return "promotion requires supporting sources"
+    if "UNRESOLVED_SOURCE" in reasons:
+        return "promotion cites an unresolved source"
     if "INELIGIBLE_SOURCE_CLASS" in reasons:
         return "ineligible source class for promotion"
     if "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in reasons:
@@ -1040,7 +1056,16 @@ class ResearchWorkflow:
                     "queue_ids": [item.queue_id for item in selections],
                 },
             )
-        defer_external = self.wiki.should_defer_external_work(workspace_id)
+        pending_wiki_pages = self.wiki.pending_queue_count(workspace_id)
+        strategy = decide_source_strategy(
+            SourceStrategyInputs(
+                wiki_qualified=profile is not None,
+                pending_wiki_pages=pending_wiki_pages,
+                wiki_discovery_attempted=discovery_attempted,
+                external_recovery_allowed=False,
+            )
+        )
+        defer_external = "DEFER_EXTERNAL_WORK" in strategy.reasons
         if defer_external:
             self._log(
                 lease,
@@ -1053,7 +1078,10 @@ class ResearchWorkflow:
                 lease,
                 "wiki.external.deferred",
                 "External recovery is disabled without an explicit configured policy",
-                data={"reason": "NO_EXTERNAL_RECOVERY_POLICY"},
+                data={
+                    "reason": "NO_EXTERNAL_RECOVERY_POLICY",
+                    "strategy": strategy.outcome,
+                },
             )
         with Session(self.engine) as session, session.begin():
             self._workspace(session, lease)
@@ -1132,32 +1160,15 @@ class ResearchWorkflow:
         self, url: str
     ) -> tuple[AcquisitionCandidate | None, str | None]:
         snapshot = getattr(self.acquisition, "policy_snapshot", None)
-        validate = getattr(self.acquisition, "validate_url", None)
+        if snapshot is None:
+            return None, "UrlPolicyError"
         try:
-            if snapshot is not None:
-                return await snapshot(url, self.acquisition_policy), None
-            if validate is not None:
-                canonical = await validate(url, self.acquisition_policy)
-                return (
-                    AcquisitionCandidate(
-                        subject_id=url,
-                        url=str(canonical),
-                        resolved_addresses=("1.1.1.1",),
-                        allow_private=self.acquisition_policy.allow_private,
-                    ),
-                    None,
-                )
-            return (
-                AcquisitionCandidate(
-                    subject_id=url,
-                    url=url,
-                    resolved_addresses=("1.1.1.1",),
-                    allow_private=self.acquisition_policy.allow_private,
-                ),
-                None,
-            )
+            candidate = await snapshot(url, self.acquisition_policy)
         except Exception as error:
             return None, type(error).__name__
+        if not candidate.resolved_addresses:
+            return None, "UrlPolicyError"
+        return candidate, None
 
     async def _acquisition_placements(
         self, urls: tuple[str, ...]
@@ -2378,7 +2389,7 @@ class ResearchWorkflow:
                 resolved_question_ids=frozenset(resolved_question_ids),
                 provenance_rate=(
                     1.0
-                    if not accepted_record_ids
+                    if reused and not accepted_fields
                     else min(1.0, accepted_field_count / len(accepted_fields))
                     if accepted_fields
                     else 0.0
@@ -2386,23 +2397,11 @@ class ResearchWorkflow:
                 unresolved_invalidating_conflicts=int(conflicts or 0),
                 unresolved_audit_decisions=int(unresolved_audits),
                 duplicate_promotions=duplicate_promotions,
+                accepted_or_reused_canon=bool(accepted or reused),
+                rejected_at_verify=bool(rejected_at_verify),
             )
         )
-        outcome = completion.outcome if (accepted or reused) else RunOutcome.PARTIAL
-        # Proposals rejected at the final verification boundary must keep the
-        # run actionable (never silently COMPLETE) and surface as research gaps
-        # so the planner can re-target the unresolved canon.
-        if rejected_at_verify:
-            outcome = RunOutcome.PARTIAL
-            completion = CompletionResult(
-                RunOutcome.PARTIAL,
-                tuple(
-                    {
-                        *completion.reasons,
-                        "REJECTED_AT_VERIFY",
-                    }
-                ),
-            )
+        outcome = completion.outcome
         loop_count = int(state.get("loop_count", 0))
         unresolved_question_ids = planned_question_ids - resolved_question_ids
         gap_batch = decide_gap_batch(

@@ -59,12 +59,26 @@ def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
     parts = urlsplit(inputs.url)
     if parts.scheme.lower() not in ALLOWED_SCHEMES:
         return _block("SCHEME_NOT_ALLOWED")
+    if parts.username or parts.password:
+        return _block("CREDENTIALS_NOT_ALLOWED")
     host = parts.hostname
     if not host:
         return _block("HOST_REQUIRED")
     loopback_host = host.lower() in {"localhost", "localhost.localdomain"}
     if loopback_host and not inputs.allow_private:
         return _block("LOOPBACK_HOST")
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+    if (
+        host_ip is not None
+        and not inputs.allow_private
+        and not host_ip.is_global
+    ):
+        return _block("NON_PUBLIC_ADDRESS")
+    if not inputs.resolved_addresses:
+        return _block("DNS_UNRESOLVED")
     for address in inputs.resolved_addresses:
         try:
             parsed = ipaddress.ip_address(address)

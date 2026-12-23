@@ -49,6 +49,10 @@ def decide_source_policy(
 ) -> Decision:
     active = policy or SourcePolicy()
     reasons: list[str] = []
+    if not sources:
+        reasons.append("NO_SUPPORTING_SOURCES")
+    if any(not source.source_id.strip() for source in sources):
+        reasons.append("UNRESOLVED_SOURCE")
     ineligible = any(
         source.source_class.upper() not in active.eligible_classes for source in sources
     )

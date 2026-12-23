@@ -87,8 +87,9 @@ Rules:
 3. **Models propose; policy promotes.** Audit verdicts are inputs to promotion,
    not canon writes.
 4. **Completion is a policy, not a summary.** Unresolved questions, missing
-   provenance, open conflicts, duplicate promotions, and verify-time rejections
-   keep a run PARTIAL.
+   provenance, missing canon, open conflicts, duplicate promotions, and
+   verify-time rejections keep a run PARTIAL. Empty source lists and unresolved
+   DNS snapshots fail closed.
 5. **One durable store.** SQLite remains authoritative. Blobs stay
    content-addressed. Secrets stay write-only.
 6. **Migrate by slice.** The V2 runtime keeps serving the UI while each slice
@@ -109,6 +110,7 @@ Rules:
 | `route_batch` | Which candidates should be tried, and in what order? | `TRY`, `SKIP` |
 | `acquisition_batch` | Which URLs may be fetched? | `FETCH`, `BLOCK` |
 | `wiki_selection` | Which inventory pages answer which questions? | `ACQUIRE`, `SKIP` |
+| `excerpt_grounding` | Does each excerpt appear in its acquired source body? | `KEEP`, `REJECT` |
 | `evidence_routing` | Where does each fragment go? | `SUPPORT`, `QUALIFY`, `CONTRADICT`, `LEAD`, `REJECT` |
 | `audit_batch` | Which proposals may proceed to promotion? | `PROMOTE`, `HOLD` |
 | `promotion_batch` | Which fields enter canon? | `CANON`, `REJECT` |
@@ -154,6 +156,8 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.kernel
 - V2 run transitions, evidence eligibility, source policy, completion, gap-loop
   continuation, wiki selection, acquisition URL placement, audit aggregation,
   field promotion, and route-candidate selection now call those batch models.
+- Fail-closed source, DNS, credential, grounding, and completion checks, plus
+  inventory and passage-quality fixes for the 2026-09-07 live relevance gap.
 - Focused unit tests for every decision model and the research kernel.
 - This architecture record and a follow-up roadmap.
 - Removal of tracked `.superpowers/` local state.
@@ -162,23 +166,68 @@ The deployed HTTP/HTMX application is unchanged in behavior. This pass makes the
 decision layer real and shared; it does not yet replace persistence, views, or
 provider adapters.
 
+## Live COMPLETE blockers
+
+The 2026-09-07 live audit never reached COMPLETE. This pass addresses the
+kernel and acquisition-quality defects that can be fixed offline:
+
+- Wiki inventory no longer keeps only the alphabetical prefix of a sitemap.
+- Passage selection prefers body text over titles and headings.
+- Excerpt grounding, fail-closed DNS, and source-policy checks now sit in the
+  kernel.
+
+Live COMPLETE remains blocked until an authorized run proves all of the
+following against current provider configuration:
+
+- Default routing no longer depends on retired models or incompatible API
+  versions.
+- HTTP 503 and structured-output failures recover through the configured
+  fallback chain.
+- Question-relevant wiki pages are acquired, and selected passages contain
+  extractable body evidence rather than headers or infobox-only windows.
+- The completion decision is `COMPLETE` with accepted canon and retrievable
+  provenance.
+
+Offline tests do not substitute for that live gate.
+
+## Cutover off `backend/app/v2/`
+
+The kernel becomes the runtime only after V2 IO is behind ports:
+
+1. **SQLite adapter.** Implement `ResearchPorts` plus run/lease storage on the
+   existing Alembic database. Decision models still receive snapshots; the
+   adapter writes effects after each batch.
+2. **Acquisition adapter.** `discover` resolves DNS and returns
+   `SourceCandidate` snapshots. `acquire` fetches only `FETCH` destinations
+   through the current URL policy, blob store, and browser/PDF fallbacks.
+3. **Provider adapter.** Routing loads candidate/credential snapshots, asks
+   `route_batch`, then calls provider adapters for `TRY` destinations.
+4. **Model-role adapter.** Plan, extract, synthesize, and audit remain LLM
+   ports. Grounding, evidence routing, promotion, and completion stay kernel
+   decisions.
+5. **HTMX adapter.** Views read query projections of runs, evidence, canon,
+   gaps, and logs. They do not decide promotion or completion.
+6. **Delete the split brain.** After those adapters serve the UI, retire
+   `workflow.py` orchestration and keep `backend/app/v2/` only as adapter
+   modules or remove it.
+
 ## Prioritized roadmap
 
-1. **Move remaining V2 gates onto decision models.** Excerpt grounding,
-   retry/lease eligibility, and cancellation at safe boundaries should become
-   kernel decisions with the same tests. DNS resolution stays an IO port;
-   the acquisition batch places URLs after that snapshot exists.
+1. **Finish remaining V2 gates as kernel decisions.** Retry/lease eligibility
+   and cancellation at safe boundaries still need the same treatment. DNS
+   resolution stays an IO port; the acquisition batch places URLs after that
+   snapshot exists.
 2. **Split the research workflow by step.** Each of inventory, plan, scout,
    acquire, extract, synthesize, audit, integrate, summarize, and complete
    becomes a small executor that loads inputs, asks a decision model, then
    writes effects.
-3. **Replace the flat V2 package with kernel + adapters.** Persistence,
-   providers, acquisition, and HTMX projections become adapters around the
-   kernel. `workflow.py` and `views.py` stop being orchestration dumps.
+3. **Install the adapters in the cutover plan above.** Persistence, providers,
+   acquisition, and HTMX projections become adapters around the kernel.
+   `workflow.py` and `views.py` stop being orchestration dumps.
 4. **Make completion the product metric.** A run is successful only when the
    completion decision is `COMPLETE` with retrievable provenance. Live
-   validation stays blocked until acquisition relevance and passage coverage
-   can satisfy that decision.
+   validation stays blocked until provider configuration, acquisition
+   relevance, and passage coverage can satisfy that decision.
 5. **Simplify operator surfaces.** Views should render kernel/query
    projections only. Settings, logs, and resets stay operational adapters.
 6. **Then, and only then, tiering and theory.** Both consume accepted canon

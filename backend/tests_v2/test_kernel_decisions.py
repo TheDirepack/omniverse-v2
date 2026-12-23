@@ -135,6 +135,9 @@ def test_source_policy_and_promotion_require_independent_high_impact_support() -
         high_impact=True,
     )
     assert not rejected.allowed
+    empty_sources = decide_source_policy((), high_impact=False)
+    assert not empty_sources.allowed
+    assert "NO_SUPPORTING_SOURCES" in empty_sources.reasons
     promotion = decide_promotion(
         PromotionInputs(
             field_name="output",
@@ -167,6 +170,7 @@ def test_completion_requires_resolved_questions_and_provenance() -> None:
             unresolved_invalidating_conflicts=0,
             unresolved_audit_decisions=0,
             duplicate_promotions=0,
+            accepted_or_reused_canon=True,
         )
     )
     assert complete.outcome == "COMPLETE"
@@ -178,10 +182,23 @@ def test_completion_requires_resolved_questions_and_provenance() -> None:
             unresolved_invalidating_conflicts=0,
             unresolved_audit_decisions=0,
             duplicate_promotions=0,
+            accepted_or_reused_canon=True,
         )
     )
     assert partial.outcome == "PARTIAL"
     assert partial.reasons == ("PLANNED_QUESTIONS_UNRESOLVED",)
+    empty = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset(),
+            resolved_question_ids=frozenset(),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+        )
+    )
+    assert empty.outcome == "PARTIAL"
+    assert "NO_ACCEPTED_CANON" in empty.reasons
 
 
 @pytest.mark.unit
@@ -337,6 +354,25 @@ def test_acquisition_url_blocks_private_and_non_http_targets() -> None:
     assert blocked.reasons == ("NON_PUBLIC_ADDRESS",)
     scheme = decide_acquisition_url(AcquisitionUrlInputs(url="file:///etc/passwd"))
     assert scheme.reasons == ("SCHEME_NOT_ALLOWED",)
+    missing_dns = decide_acquisition_url(
+        AcquisitionUrlInputs(url="https://example.test/page")
+    )
+    assert missing_dns.reasons == ("DNS_UNRESOLVED",)
+    loopback = decide_acquisition_url(
+        AcquisitionUrlInputs(url="http://127.0.0.1/secret")
+    )
+    assert loopback.reasons == ("NON_PUBLIC_ADDRESS",)
+    metadata = decide_acquisition_url(
+        AcquisitionUrlInputs(url="http://169.254.169.254/latest")
+    )
+    assert metadata.reasons == ("NON_PUBLIC_ADDRESS",)
+    credentialed = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="https://user:pass@example.test/x",
+            resolved_addresses=("93.184.216.34",),
+        )
+    )
+    assert credentialed.reasons == ("CREDENTIALS_NOT_ALLOWED",)
 
 
 @pytest.mark.unit
@@ -495,6 +531,24 @@ def test_batch_models_place_every_item_in_one_pass() -> None:
         )
     )
     assert gaps.ids_for("RETRY") == ("q2",)
+
+    from app.kernel.decisions.grounding import (
+        ExcerptGroundingInputs,
+        GroundingFragment,
+        decide_excerpt_grounding,
+    )
+
+    grounding = decide_excerpt_grounding(
+        ExcerptGroundingInputs(
+            fragments=(
+                GroundingFragment("ok", "src", "The engine produces 40 MW."),
+                GroundingFragment("bad", "src", "Invented 9000 MW."),
+            ),
+            source_bodies={"src": "The engine produces 40 MW."},
+        )
+    )
+    assert grounding.ids_for("KEEP") == ("ok",)
+    assert grounding.ids_for("REJECT") == ("bad",)
 
     wiki = decide_wiki_selection(
         WikiSelectionInputs(

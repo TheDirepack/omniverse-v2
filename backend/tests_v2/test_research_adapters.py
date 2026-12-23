@@ -400,11 +400,14 @@ def test_plain_text_normalization_and_targeting_are_bounded_and_do_not_broaden()
     )
     assert targeted.targeting_status == "MATCHED"
     assert [passage.text for passage in targeted.selected_passages] == [
-        "Origins",
         "General background.",
         "The exact signal appears near a reactor.",
+        "Adjacent context.",
     ]
-    assert [passage.priority for passage in targeted.selected_passages] == [0, 0, 1]
+    assert all(
+        passage.kind not in {"title", "heading"}
+        for passage in targeted.selected_passages
+    )
 
     missing = preprocess_document(text, "text/plain", exact_phrases=("not present",))
     assert missing.targeting_status is TargetingStatus.NO_RELEVANT_PASSAGE
@@ -415,6 +418,29 @@ def test_plain_text_normalization_and_targeting_are_bounded_and_do_not_broaden()
     )
     assert broad.targeting_status == "BROAD"
     assert [passage.text for passage in broad.selected_passages] == ["one", "two"]
+
+    headed = preprocess_document(
+        "# NCR Heavy Trooper\n\nInfobox armor class heavy.\n\n"
+        "The NCR Heavy Trooper wears reinforced metal armor.",
+        "text/plain",
+        keywords=("trooper", "armor"),
+        max_selected_passages=2,
+    )
+    assert [passage.text for passage in headed.selected_passages] == [
+        "Infobox armor class heavy.",
+        "The NCR Heavy Trooper wears reinforced metal armor.",
+    ]
+
+    long_headed = preprocess_document(
+        "# Title\n\n" + "\n\n".join(f"Body fact {index}." for index in range(1, 6)),
+        "text/plain",
+        max_selected_passages=3,
+    )
+    assert all(
+        passage.kind not in {"title", "heading"}
+        for passage in long_headed.selected_passages
+    )
+    assert len(long_headed.selected_passages) == 3
 
 
 @pytest.mark.asyncio

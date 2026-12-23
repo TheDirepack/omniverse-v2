@@ -44,6 +44,7 @@ class _DemoPorts:
                 url="https://example.test/fusion-engine",
                 source_class="PRIMARY",
                 lineage_id="primary-manual",
+                resolved_addresses=("93.184.216.34",),
             ),
         )
 

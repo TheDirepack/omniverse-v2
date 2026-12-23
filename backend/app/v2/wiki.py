@@ -40,7 +40,7 @@ _TERMINAL_QUEUE_STATUSES = frozenset(
 )
 _MAX_SITEMAP_INDEXES = 8
 _MAX_SITEMAP_XML_BYTES = 50_000_000
-_MAX_INVENTORY_PAGES = 500
+_MAX_INVENTORY_PAGES = 5_000
 _TERM_PATTERN = re.compile(r"[a-z0-9]{3,}")
 
 
@@ -181,6 +181,25 @@ def _profile_record(profile: WikiProfile) -> QualifiedWikiProfile:
         qualified_at=profile.qualified_at,
         inventory_fetched_at=profile.inventory_fetched_at,
     )
+
+
+def _bounded_inventory_entries(
+    entries: list[SitemapEntry],
+) -> tuple[SitemapEntry, ...]:
+    unique: list[SitemapEntry] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if entry.canonical_url in seen:
+            continue
+        seen.add(entry.canonical_url)
+        unique.append(entry)
+    if len(unique) <= _MAX_INVENTORY_PAGES:
+        return tuple(unique)
+    ranked = sorted(
+        unique,
+        key=lambda item: hashlib.sha256(item.canonical_url.encode()).hexdigest(),
+    )
+    return tuple(ranked[:_MAX_INVENTORY_PAGES])
 
 
 def _inventory_metadata(canonical_url: str) -> tuple[str, list[str], list[str]]:
@@ -364,11 +383,12 @@ class WikiResearchFoundation:
         validated: dict[str, SitemapEntry] = {}
         if self.acquisition is None:
             raise RuntimeError("wiki inventory requires an acquisition service")
-        for entry in sorted(entries, key=lambda item: item.canonical_url):
-            if len(validated) >= _MAX_INVENTORY_PAGES:
-                break
-            if urlsplit(entry.canonical_url).hostname != same_host:
-                continue
+        same_host_entries = [
+            entry
+            for entry in entries
+            if urlsplit(entry.canonical_url).hostname == same_host
+        ]
+        for entry in _bounded_inventory_entries(same_host_entries):
             try:
                 canonical = await self.acquisition.validate_url(
                     entry.canonical_url, policy
@@ -531,7 +551,7 @@ class WikiResearchFoundation:
                 )
         return tuple(output)
 
-    def should_defer_external_work(self, workspace_id: str) -> bool:
+    def pending_queue_count(self, workspace_id: str) -> int:
         with Session(self.engine) as session:
             pending = session.scalar(
                 select(func.count())
@@ -541,15 +561,25 @@ class WikiResearchFoundation:
                     WikiPageQueue.status.not_in(_TERMINAL_QUEUE_STATUSES),
                 )
             )
-            decision = decide_source_strategy(
-                SourceStrategyInputs(
-                    wiki_qualified=True,
-                    pending_wiki_pages=int(pending or 0),
-                    wiki_discovery_attempted=True,
-                    external_recovery_allowed=True,
-                )
+        return int(pending or 0)
+
+    def should_defer_external_work(
+        self,
+        workspace_id: str,
+        *,
+        wiki_qualified: bool,
+        wiki_discovery_attempted: bool,
+        external_recovery_allowed: bool = False,
+    ) -> bool:
+        decision = decide_source_strategy(
+            SourceStrategyInputs(
+                wiki_qualified=wiki_qualified,
+                pending_wiki_pages=self.pending_queue_count(workspace_id),
+                wiki_discovery_attempted=wiki_discovery_attempted,
+                external_recovery_allowed=external_recovery_allowed,
             )
-            return "DEFER_EXTERNAL_WORK" in decision.reasons
+        )
+        return "DEFER_EXTERNAL_WORK" in decision.reasons
 
     def approved_inventory(
         self, profile_id: str | None, *, limit: int = 50

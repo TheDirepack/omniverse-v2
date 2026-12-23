@@ -52,6 +52,7 @@ class _HappyPorts:
                 url="https://example.test/engine",
                 source_class="PRIMARY",
                 lineage_id="manual",
+                resolved_addresses=("93.184.216.34",),
             ),
         )
 
@@ -189,5 +190,177 @@ def test_research_kernel_blocks_private_acquisition_targets() -> None:
     assert result.canon == ()
     assert any(
         item.model == "acquisition_batch" and item.destination == "BLOCK"
+        for item in result.decisions
+    )
+
+
+@pytest.mark.unit
+def test_gap_loop_keeps_unofficial_rejected_on_empty_later_loop() -> None:
+    class _UnofficialThenEmpty(_HappyPorts):
+        def __init__(self) -> None:
+            self.discoveries = 0
+
+        def discover(self, brief, questions):
+            self.discoveries += 1
+            if self.discoveries > 1:
+                return ()
+            return (
+                SourceCandidate(
+                    source_id="src-unofficial",
+                    url="https://example.test/engine",
+                    source_class="UNOFFICIAL",
+                    lineage_id="manual",
+                    resolved_addresses=("93.184.216.34",),
+                ),
+            )
+
+        def acquire(self, brief, questions, candidates):
+            return tuple(
+                AcquiredSource(
+                    source_id=candidate.source_id,
+                    url=candidate.url,
+                    source_class=candidate.source_class,
+                    lineage_id=candidate.lineage_id,
+                    body="The engine produces 40 MW.",
+                    resolved_addresses=candidate.resolved_addresses,
+                )
+                for candidate in candidates
+            )
+
+        def extract(self, brief, questions, sources):
+            if not sources:
+                return ()
+            return super().extract(brief, questions, sources)
+
+    result = ResearchKernel().run(_brief(max_gap_loops=1), _UnofficialThenEmpty())
+    assert result.outcome == "PARTIAL"
+    assert result.canon == ()
+    assert result.loop_count == 1
+    assert any(
+        item.model == "promotion_batch" and "INELIGIBLE_SOURCE_CLASS" in item.reasons
+        for item in result.decisions
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("url", "addresses"),
+    [
+        ("https://example.test/engine", ()),
+        ("http://127.0.0.1/engine", ()),
+        ("http://169.254.169.254/latest", ("169.254.169.254",)),
+        ("https://user:pass@example.test/engine", ("93.184.216.34",)),
+    ],
+)
+def test_research_kernel_fails_closed_on_unresolved_or_unsafe_urls(
+    url: str, addresses: tuple[str, ...]
+) -> None:
+    class _UnsafePorts(_HappyPorts):
+        def discover(self, brief, questions):
+            return (
+                SourceCandidate(
+                    source_id="src-unsafe",
+                    url=url,
+                    source_class="PRIMARY",
+                    lineage_id="manual",
+                    resolved_addresses=addresses,
+                ),
+            )
+
+        def acquire(self, brief, questions, candidates):
+            assert candidates == ()
+            return ()
+
+        def extract(self, brief, questions, sources):
+            assert sources == ()
+            return ()
+
+        def synthesize(self, brief, fragments):
+            return ()
+
+        def audit(self, brief, proposals, fragments):
+            return ()
+
+    result = ResearchKernel().run(_brief(max_gap_loops=0), _UnsafePorts())
+    assert result.outcome != "COMPLETE"
+    assert result.canon == ()
+    assert any(
+        item.model == "acquisition_batch" and item.destination == "BLOCK"
+        for item in result.decisions
+    )
+
+
+@pytest.mark.unit
+def test_research_kernel_rejects_ungrounded_excerpts_before_synthesis() -> None:
+    class _UngroundedPorts(_HappyPorts):
+        def extract(self, brief, questions, sources):
+            fragment = super().extract(brief, questions, sources)[0]
+            return (
+                EvidenceFragment(
+                    fragment_id=fragment.fragment_id,
+                    question_id=fragment.question_id,
+                    source_id=fragment.source_id,
+                    excerpt="Invented output of 9000 MW.",
+                    support_role=fragment.support_role,
+                    world_id=fragment.world_id,
+                    subject_ids=fragment.subject_ids,
+                    continuity=fragment.continuity,
+                    era_or_timepoint=fragment.era_or_timepoint,
+                    branch_id=fragment.branch_id,
+                    conditions=fragment.conditions,
+                ),
+            )
+
+        def synthesize(self, brief, fragments):
+            assert fragments == ()
+            return ()
+
+        def audit(self, brief, proposals, fragments):
+            return ()
+
+    result = ResearchKernel().run(_brief(max_gap_loops=0), _UngroundedPorts())
+    assert result.outcome != "COMPLETE"
+    assert result.canon == ()
+    assert any(
+        item.model == "excerpt_grounding" and item.destination == "REJECT"
+        for item in result.decisions
+    )
+
+
+@pytest.mark.unit
+def test_research_kernel_does_not_synthesize_rejected_evidence() -> None:
+    seen: list[tuple[str, ...]] = []
+
+    class _OutOfScopePorts(_HappyPorts):
+        def extract(self, brief, questions, sources):
+            fragment = super().extract(brief, questions, sources)[0]
+            return (
+                fragment,
+                EvidenceFragment(
+                    fragment_id="frag-wrong",
+                    question_id=fragment.question_id,
+                    source_id=fragment.source_id,
+                    excerpt=fragment.excerpt,
+                    support_role="SUPPORTS",
+                    world_id=fragment.world_id,
+                    subject_ids=fragment.subject_ids,
+                    continuity="alternate",
+                    era_or_timepoint=fragment.era_or_timepoint,
+                    branch_id=fragment.branch_id,
+                    conditions=fragment.conditions,
+                ),
+            )
+
+        def synthesize(self, brief, fragments):
+            seen.append(tuple(item.fragment_id for item in fragments))
+            return super().synthesize(brief, fragments)
+
+    result = ResearchKernel().run(_brief(), _OutOfScopePorts())
+    assert seen == [("frag-1",)]
+    assert result.outcome == "COMPLETE"
+    assert any(
+        item.model == "evidence_routing"
+        and item.subject_id == "frag-wrong"
+        and item.destination == "REJECT"
         for item in result.decisions
     )

@@ -40,7 +40,7 @@ class SourceCandidate:
     url: str
     source_class: str
     lineage_id: str | None
-    resolved_addresses: tuple[str, ...] = ("1.1.1.1",)
+    resolved_addresses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +50,7 @@ class AcquiredSource:
     source_class: str
     lineage_id: str | None
     body: str
-    resolved_addresses: tuple[str, ...] = ("1.1.1.1",)
+    resolved_addresses: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

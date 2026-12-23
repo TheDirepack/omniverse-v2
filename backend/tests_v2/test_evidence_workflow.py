@@ -121,8 +121,29 @@ class FakeAcquisition:
         self.blobs = blobs
         self.calls = 0
 
+    async def policy_snapshot(self, url, policy):
+        import ipaddress
+        from urllib.parse import urlsplit
+
+        from app.kernel.decisions.acquisition import AcquisitionCandidate
+        from app.v2.acquisition import canonicalize_url
+
+        canonical = canonicalize_url(url)
+        host = urlsplit(canonical).hostname or ""
+        try:
+            addresses = (str(ipaddress.ip_address(host)),)
+        except ValueError:
+            addresses = ("93.184.216.34",)
+        return AcquisitionCandidate(
+            subject_id=url,
+            url=canonical,
+            resolved_addresses=addresses,
+            allow_private=policy.allow_private,
+        )
+
     async def validate_url(self, url, policy):
-        return url
+        candidate = await self.policy_snapshot(url, policy)
+        return candidate.url
 
     async def fetch_http(self, url, policy):
         from app.v2.acquisition import HttpResponse
@@ -1039,6 +1060,51 @@ async def test_acquire_records_an_approved_wiki_page_failure(workflow_parts):
     assert checkpoint.state_json["acquisition_misses"][0]["status"] == (
         "ACQUISITION_FAILED"
     )
+
+
+@pytest.mark.asyncio
+async def test_acquire_uses_real_url_policy_without_fabricated_dns(
+    workflow_parts,
+) -> None:
+    engine, blobs = workflow_parts
+    acquisition = FakeAcquisition(engine, blobs)
+    workflow = ResearchWorkflow(
+        engine,
+        ResearchRunKernel(engine),
+        object(),
+        object(),
+        acquisition,
+    )
+    fetch_ids, failures = await workflow._acquisition_placements(
+        (
+            "https://example.test/fusion",
+            "http://127.0.0.1/secret",
+            "https://user:pass@example.test/x",
+        )
+    )
+    assert fetch_ids == {"https://example.test/fusion"}
+    assert failures["http://127.0.0.1/secret"] == "UrlPolicyError"
+    assert failures["https://user:pass@example.test/x"] == "UrlPolicyError"
+    snapshot = await acquisition.policy_snapshot(
+        "https://example.test/fusion", workflow.acquisition_policy
+    )
+    assert snapshot.resolved_addresses == ("93.184.216.34",)
+    assert "1.1.1.1" not in snapshot.resolved_addresses
+
+
+@pytest.mark.asyncio
+async def test_workflow_snapshot_fails_closed_without_policy_snapshot() -> None:
+    class BareAcquisition:
+        pass
+
+    workflow = ResearchWorkflow(
+        None, object(), object(), object(), BareAcquisition()
+    )
+    candidate, failure = await workflow._snapshot_acquisition_url(
+        "https://example.test/fusion"
+    )
+    assert candidate is None
+    assert failure == "UrlPolicyError"
 
 
 @pytest.mark.asyncio

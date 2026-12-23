@@ -22,6 +22,11 @@ from app.kernel.decisions.evidence import (
     decide_evidence_routing,
 )
 from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_batch
+from app.kernel.decisions.grounding import (
+    ExcerptGroundingInputs,
+    GroundingFragment,
+    decide_excerpt_grounding,
+)
 from app.kernel.decisions.promotion import (
     PromotionInputs,
     SourceRef,
@@ -31,7 +36,12 @@ from app.kernel.decisions.source_strategy import (
     SourceStrategyInputs,
     decide_source_strategy,
 )
-from app.kernel.research.ports import EvidenceFragment, ResearchBrief, ResearchPorts
+from app.kernel.research.ports import (
+    AcquiredSource,
+    EvidenceFragment,
+    ResearchBrief,
+    ResearchPorts,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +63,12 @@ class ResearchResult:
     loop_count: int
 
 
+_SYNTHESIS_DESTINATIONS = frozenset({"SUPPORT", "QUALIFY", "CONTRADICT"})
+
+
 @dataclass
 class _LoopState:
+    sources: dict[str, AcquiredSource] = field(default_factory=dict)
     fragments: dict[str, EvidenceFragment] = field(default_factory=dict)
     question_fragments: dict[str, list[str]] = field(default_factory=dict)
     canon: list[CanonField] = field(default_factory=list)
@@ -120,10 +134,32 @@ class ResearchKernel:
             allowed_sources = tuple(
                 source for source in sources if source.source_id in allowed_ids
             )
+            for source in allowed_sources:
+                state.sources[source.source_id] = source
 
             fragments = ports.extract(brief, questions, allowed_sources)
+            grounding = decide_excerpt_grounding(
+                ExcerptGroundingInputs(
+                    fragments=tuple(
+                        GroundingFragment(
+                            fragment_id=fragment.fragment_id,
+                            source_id=fragment.source_id,
+                            excerpt=fragment.excerpt,
+                        )
+                        for fragment in fragments
+                    ),
+                    source_bodies={
+                        source_id: source.body
+                        for source_id, source in state.sources.items()
+                    },
+                )
+            )
+            _record(state, grounding)
+            grounded_ids = set(grounding.ids_for("KEEP"))
             before = set(state.fragments)
             for fragment in fragments:
+                if fragment.fragment_id not in grounded_ids:
+                    continue
                 state.fragments[fragment.fragment_id] = fragment
                 state.question_fragments.setdefault(fragment.question_id, []).append(
                     fragment.fragment_id
@@ -140,13 +176,23 @@ class ResearchKernel:
                 )
             )
             _record(state, evidence_batch)
+            synthesis_ids = {
+                decision.subject_id
+                for decision in evidence_batch.decisions
+                if decision.destination in _SYNTHESIS_DESTINATIONS
+            }
+            synthesis_fragments = tuple(
+                fragment
+                for fragment in state.fragments.values()
+                if fragment.fragment_id in synthesis_ids
+            )
 
-            proposals = ports.synthesize(brief, tuple(state.fragments.values()))
-            verdicts = ports.audit(brief, proposals, tuple(state.fragments.values()))
+            proposals = ports.synthesize(brief, synthesis_fragments)
+            verdicts = ports.audit(brief, proposals, synthesis_fragments)
             verdict_by_field = {
                 (item.proposal_id, item.field_name): item.verdict for item in verdicts
             }
-            source_by_id = {source.source_id: source for source in allowed_sources}
+            source_by_id = state.sources
 
             audit_batch = decide_audit_batch(
                 tuple(
@@ -304,17 +350,23 @@ def _promotion_inputs(
         fragment_id: _evidence_record(fragment)
         for fragment_id, fragment in fragments.items()
     }
-    sources = tuple(
-        SourceRef(
-            source_id=source.source_id,
-            source_class=source.source_class,
-            lineage_id=source.lineage_id,
+    sources = []
+    for fragment_id in item.supporting_ids:
+        fragment = fragments.get(fragment_id)
+        source = (
+            source_by_id.get(fragment.source_id) if fragment is not None else None
         )
-        for fragment_id in item.supporting_ids
-        if fragment_id in fragments
-        for source in [source_by_id.get(fragments[fragment_id].source_id)]
-        if source is not None
-    )
+        if source is None:
+            sources.append(SourceRef(source_id="", source_class="UNRESOLVED"))
+            continue
+        sources.append(
+            SourceRef(
+                source_id=source.source_id,
+                source_class=source.source_class,
+                lineage_id=source.lineage_id,
+            )
+        )
+    sources = tuple(sources)
     return PromotionInputs(
         field_name=item.name,
         field_value=item.value,

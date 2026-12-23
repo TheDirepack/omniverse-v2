@@ -31,6 +31,11 @@ from app.kernel.decisions.gap_loop import (
     decide_gap_batch,
     decide_gap_loop,
 )
+from app.kernel.decisions.grounding import (
+    ExcerptGroundingInputs,
+    GroundingFragment,
+    decide_excerpt_grounding,
+)
 from app.kernel.decisions.promotion import (
     PromotionInputs,
     SourceRef,
@@ -72,7 +77,9 @@ __all__ = [
     "EvidenceEligibilityInputs",
     "EvidenceRecord",
     "EvidenceRoutingInputs",
+    "ExcerptGroundingInputs",
     "GapLoopInputs",
+    "GroundingFragment",
     "PromotionInputs",
     "ProposalAuditView",
     "ResearchScopeView",
@@ -90,6 +97,7 @@ __all__ = [
     "decide_completion",
     "decide_evidence_eligibility",
     "decide_evidence_routing",
+    "decide_excerpt_grounding",
     "decide_gap_batch",
     "decide_gap_loop",
     "decide_promotion",

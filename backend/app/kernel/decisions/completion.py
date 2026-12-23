@@ -13,7 +13,7 @@ class CompletionInputs:
     unresolved_invalidating_conflicts: int
     unresolved_audit_decisions: int
     duplicate_promotions: int
-    accepted_or_reused_canon: bool = True
+    accepted_or_reused_canon: bool = False
     rejected_at_verify: bool = False
 
 

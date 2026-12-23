@@ -309,6 +309,7 @@ def test_completion_requires_each_planned_question_and_exact_provenance() -> Non
         unresolved_invalidating_conflicts=0,
         unresolved_audit_decisions=0,
         duplicate_promotions=0,
+        accepted_or_reused_canon=True,
     )
     assert evaluate_completion(complete).outcome.value == "COMPLETE"
     partial = evaluate_completion(
@@ -319,10 +320,23 @@ def test_completion_requires_each_planned_question_and_exact_provenance() -> Non
             unresolved_invalidating_conflicts=0,
             unresolved_audit_decisions=0,
             duplicate_promotions=0,
+            accepted_or_reused_canon=True,
         )
     )
     assert partial.outcome.value == "PARTIAL"
     assert partial.reasons == ("PLANNED_QUESTIONS_UNRESOLVED",)
+    empty = evaluate_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset(),
+            resolved_question_ids=frozenset(),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+        )
+    )
+    assert empty.outcome.value == "PARTIAL"
+    assert "NO_ACCEPTED_CANON" in empty.reasons
 
 
 @pytest.mark.integration
@@ -438,20 +452,43 @@ def test_source_metadata_and_mirror_lineage_are_reproducible(engine: Engine) -> 
 def test_source_policy_rejects_unknown_and_requires_independent_support() -> None:
     with pytest.raises(EvidenceEligibilityError, match="ineligible source"):
         validate_promotion_source_policy(
-            ({"source_class": "UNKNOWN", "lineage_id": "a"},), high_impact=False
+            (
+                {
+                    "source_id": "s-unknown",
+                    "source_class": "UNKNOWN",
+                    "lineage_id": "a",
+                },
+            ),
+            high_impact=False,
         )
     with pytest.raises(EvidenceEligibilityError, match="independent"):
         validate_promotion_source_policy(
             (
-                {"source_class": "PRIMARY", "lineage_id": "same"},
-                {"source_class": "SECONDARY", "lineage_id": "same"},
+                {
+                    "source_id": "s1",
+                    "source_class": "PRIMARY",
+                    "lineage_id": "same",
+                },
+                {
+                    "source_id": "s2",
+                    "source_class": "SECONDARY",
+                    "lineage_id": "same",
+                },
             ),
             high_impact=True,
         )
     validate_promotion_source_policy(
         (
-            {"source_class": "PRIMARY", "lineage_id": "one"},
-            {"source_class": "SECONDARY", "lineage_id": "two"},
+            {
+                "source_id": "s1",
+                "source_class": "PRIMARY",
+                "lineage_id": "one",
+            },
+            {
+                "source_id": "s2",
+                "source_class": "SECONDARY",
+                "lineage_id": "two",
+            },
         ),
         high_impact=True,
     )

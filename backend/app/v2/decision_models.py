@@ -208,6 +208,7 @@ class LocalDecisionModelAdapter(_HttpDecisionAdapter):
         rerank_model: str = "rerank",
         embed_model: str = "embed",
         classify_model: str = "classify",
+        entailment_model: str = "nli",
         api_key: str | None = None,
     ) -> None:
         super().__init__(
@@ -220,6 +221,7 @@ class LocalDecisionModelAdapter(_HttpDecisionAdapter):
         self.rerank_model = rerank_model
         self.embed_model = embed_model
         self.classify_model = classify_model
+        self.entailment_model = entailment_model
 
     async def rerank(
         self, query: str, candidates: tuple[RerankCandidate, ...]
@@ -309,30 +311,16 @@ class LocalDecisionModelAdapter(_HttpDecisionAdapter):
             return Classification(label=label, score=score, scores=scores)
 
     async def score(self, premise: str, hypothesis: str) -> EntailmentScore:
-        try:
-            payload = await self._post(
-                "/v1/entailment",
-                {
-                    "model": self.classify_model,
-                    "premise": premise,
-                    "hypothesis": hypothesis,
-                },
-            )
-            return parse_entailment(payload)
-        except (DecisionModelError, httpx.HTTPError):
-            classification = await self.classify(
-                f"Premise: {premise}\nHypothesis: {hypothesis}",
-                _ENTAILMENT_LABELS,
-            )
-            mapped = dict(classification.scores)
-            return EntailmentScore(
-                classification.label
-                if classification.label in _ENTAILMENT_LABELS
-                else "NEUTRAL",
-                mapped.get("ENTAILMENT", 0.0),
-                mapped.get("CONTRADICTION", 0.0),
-                mapped.get("NEUTRAL", 0.0),
-            )
+        payload = await self._post(
+            "/v1/entailment",
+            {
+                "model": self.entailment_model,
+                "premise": premise,
+                "hypothesis": hypothesis,
+            },
+        )
+        return parse_entailment(payload)
+
 
 
 class HostedDecisionModelAdapter(_HttpDecisionAdapter):
@@ -398,30 +386,15 @@ class HostedDecisionModelAdapter(_HttpDecisionAdapter):
         return parse_classification(payload, labels)
 
     async def score(self, premise: str, hypothesis: str) -> EntailmentScore:
-        try:
-            payload = await self._post(
-                "/v1/entailment",
-                {
-                    "model": self.entailment_model,
-                    "premise": premise,
-                    "hypothesis": hypothesis,
-                },
-            )
-            return parse_entailment(payload)
-        except (DecisionModelError, httpx.HTTPError):
-            classification = await self.classify(
-                hypothesis,
-                _ENTAILMENT_LABELS,
-                context=premise,
-            )
-            mapped = {label.upper(): score for label, score in classification.scores}
-            label = classification.label.upper()
-            return EntailmentScore(
-                label if label in _ENTAILMENT_LABELS else "NEUTRAL",
-                mapped.get("ENTAILMENT", 0.0),
-                mapped.get("CONTRADICTION", 0.0),
-                mapped.get("NEUTRAL", 0.0),
-            )
+        payload = await self._post(
+            "/v1/entailment",
+            {
+                "model": self.entailment_model,
+                "premise": premise,
+                "hypothesis": hypothesis,
+            },
+        )
+        return parse_entailment(payload)
 
 
 class FallbackDecisionModels:
@@ -469,8 +442,8 @@ class _FallbackEntailment:
     async def score(self, premise, hypothesis):
         try:
             return await self.primary.score(premise, hypothesis)
-        except Exception:
-            return await self.fallback.score(premise, hypothesis)
+        except (DecisionModelError, httpx.HTTPError, ValueError):
+            return EntailmentScore("NEUTRAL", 0.0, 0.0, 1.0)
 
 
 def build_decision_models(
@@ -489,6 +462,7 @@ def build_decision_models(
             rerank_model=config.decision_model_rerank_model,
             embed_model=config.decision_model_embed_model,
             classify_model=config.decision_model_classify_model,
+            entailment_model=config.decision_model_entailment_model,
             api_key=config.decision_model_api_key,
         )
         return FallbackDecisionModels(

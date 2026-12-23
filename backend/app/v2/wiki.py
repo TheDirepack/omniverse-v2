@@ -21,6 +21,18 @@ from defusedxml.common import DefusedXmlException
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.source_strategy import (
+    SourceStrategyInputs,
+    decide_source_strategy,
+)
+from app.kernel.decisions.wiki_selection import (
+    WikiPageView,
+    WikiQuestionView,
+    WikiSelectionInputs,
+    match_score,
+    select_wiki_pages,
+)
+from app.kernel.ml.types import RerankCandidate
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
 
@@ -29,7 +41,7 @@ _TERMINAL_QUEUE_STATUSES = frozenset(
 )
 _MAX_SITEMAP_INDEXES = 8
 _MAX_SITEMAP_XML_BYTES = 50_000_000
-_MAX_INVENTORY_PAGES = 500
+_MAX_INVENTORY_PAGES = 5_000
 _TERM_PATTERN = re.compile(r"[a-z0-9]{3,}")
 
 
@@ -172,6 +184,25 @@ def _profile_record(profile: WikiProfile) -> QualifiedWikiProfile:
     )
 
 
+def _bounded_inventory_entries(
+    entries: list[SitemapEntry],
+) -> tuple[SitemapEntry, ...]:
+    unique: list[SitemapEntry] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if entry.canonical_url in seen:
+            continue
+        seen.add(entry.canonical_url)
+        unique.append(entry)
+    if len(unique) <= _MAX_INVENTORY_PAGES:
+        return tuple(unique)
+    ranked = sorted(
+        unique,
+        key=lambda item: hashlib.sha256(item.canonical_url.encode()).hexdigest(),
+    )
+    return tuple(ranked[:_MAX_INVENTORY_PAGES])
+
+
 def _inventory_metadata(canonical_url: str) -> tuple[str, list[str], list[str]]:
     path = unquote(urlsplit(canonical_url).path).rstrip("/")
     leaf = path.rsplit("/", 1)[-1] or "Wiki page"
@@ -182,37 +213,16 @@ def _inventory_metadata(canonical_url: str) -> tuple[str, list[str], list[str]]:
     return title, aliases, terms
 
 
-def _terms(value: str) -> set[str]:
-    return set(_TERM_PATTERN.findall(value.casefold()))
-
-
-def _match_score(page: WikiInventoryPage, question: dict[str, Any]) -> int:
-    request_text = " ".join(
-        [str(question.get("question", "")), *question.get("queries", ())]
-    ).casefold()
-    request_terms = _terms(request_text)
-    if not request_terms:
-        return 0
-    score = 0
-    for text, weight in (
-        (page.title, 4),
-        *((alias, 3) for alias in page.aliases_json),
-        *((term, 2) for term in page.section_terms_json),
-    ):
-        normalized = " ".join(_TERM_PATTERN.findall(str(text).casefold()))
-        if normalized and normalized in request_text:
-            score += weight * 10
-        score += weight * len(_terms(str(text)) & request_terms)
-    return score
-
-
 class WikiResearchFoundation:
     """Owns URL validation, cached sitemap ingestion, and deterministic page queues."""
 
-    def __init__(self, engine, acquisition, *, clock=None) -> None:
+    def __init__(
+        self, engine, acquisition, *, clock=None, decision_models=None
+    ) -> None:
         self.engine = engine
         self.acquisition = acquisition
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.decision_models = decision_models
 
     def profile_for_scope(
         self, world_id: str, scope: dict[str, Any]
@@ -377,11 +387,12 @@ class WikiResearchFoundation:
         validated: dict[str, SitemapEntry] = {}
         if self.acquisition is None:
             raise RuntimeError("wiki inventory requires an acquisition service")
-        for entry in sorted(entries, key=lambda item: item.canonical_url):
-            if len(validated) >= _MAX_INVENTORY_PAGES:
-                break
-            if urlsplit(entry.canonical_url).hostname != same_host:
-                continue
+        same_host_entries = [
+            entry
+            for entry in entries
+            if urlsplit(entry.canonical_url).hostname == same_host
+        ]
+        for entry in _bounded_inventory_entries(same_host_entries):
             try:
                 canonical = await self.acquisition.validate_url(
                     entry.canonical_url, policy
@@ -433,24 +444,80 @@ class WikiResearchFoundation:
                 _profile_record(profile), False, len(validated)
             )
 
+    async def rerank_scores_for_questions(
+        self,
+        *,
+        profile_id: str,
+        questions: tuple[dict[str, Any], ...],
+    ) -> dict[tuple[str, str], float]:
+        """Rerank recalled wiki pages against each research question."""
+
+        if self.decision_models is None:
+            return {}
+        with Session(self.engine) as session:
+            pages = session.scalars(
+                select(WikiInventoryPage)
+                .where(
+                    WikiInventoryPage.profile_id == profile_id,
+                    WikiInventoryPage.active.is_(True),
+                )
+                .order_by(WikiInventoryPage.canonical_url)
+            ).all()
+        scores: dict[tuple[str, str], float] = {}
+        for question in questions:
+            view = WikiQuestionView(
+                question_id=str(question["id"]),
+                question=str(question.get("question", "")),
+                queries=tuple(question.get("queries", ())),
+                priority=int(question["priority"]),
+                source_budget=int(question["source_budget"]),
+            )
+            recalled = []
+            for page in pages:
+                page_view = WikiPageView(
+                    page_id=page.id,
+                    canonical_url=page.canonical_url,
+                    title=page.title,
+                    aliases=tuple(page.aliases_json),
+                    section_terms=tuple(page.section_terms_json),
+                )
+                if match_score(page_view, view):
+                    recalled.append(
+                        RerankCandidate(
+                            page.id,
+                            " ".join(
+                                (
+                                    page.title,
+                                    *page.aliases_json,
+                                    *page.section_terms_json,
+                                    page.canonical_url,
+                                )
+                            ),
+                        )
+                    )
+            if not recalled:
+                continue
+            ranked = await self.decision_models.reranker.rerank(
+                " ".join((view.question, *view.queries)),
+                tuple(recalled),
+            )
+            for item in ranked:
+                scores[(item.candidate_id, view.question_id)] = item.score
+        return scores
+
     def select_and_enqueue(
         self,
         *,
         profile_id: str,
         workspace_id: str,
         questions: tuple[dict[str, Any], ...],
+        rerank_scores: dict[tuple[str, str], float] | None = None,
     ) -> tuple[WikiQueueSelection, ...]:
         """Match title, alias, and section terms with stable URL queue ordering."""
 
-        capacities = {
-            str(question["id"]): int(question["source_budget"])
-            for question in questions
-        }
         question_priorities = {
             str(question["id"]): int(question["priority"]) for question in questions
         }
-        remaining = dict(capacities)
-        matches: list[tuple[int, int, str, str, WikiInventoryPage]] = []
         with Session(self.engine) as session:
             pages = session.scalars(
                 select(WikiInventoryPage)
@@ -468,60 +535,52 @@ class WikiResearchFoundation:
                     )
                 ).all()
             }
-            for question in questions:
-                question_id = str(question["id"])
-                for page in pages:
-                    prior = existing.get(page.id)
-                    if prior is not None and prior.status in _TERMINAL_QUEUE_STATUSES:
-                        continue
-                    score = _match_score(page, question)
-                    if score:
-                        matches.append(
-                            (
-                                int(question["priority"]),
-                                -score,
-                                page.canonical_url,
-                                question_id,
-                                page,
-                            )
-                        )
-        selected_by_page: dict[str, dict[str, Any]] = {}
-        for priority, negative_score, _url, question_id, page in sorted(matches):
-            if remaining.get(question_id, 0) <= 0:
-                continue
-            remaining[question_id] -= 1
-            selection = selected_by_page.setdefault(
-                page.id,
-                {
-                    "page": page,
-                    "question_ids": [],
-                    "priority": priority,
-                    "score": -negative_score,
-                },
+            pages_by_id = {page.id: page for page in pages}
+            terminal_page_ids = frozenset(
+                page_id
+                for page_id, item in existing.items()
+                if item.status in _TERMINAL_QUEUE_STATUSES
             )
-            selection["question_ids"].append(question_id)
-            selection["priority"] = min(int(selection["priority"]), priority)
-            selection["score"] = max(int(selection["score"]), -negative_score)
+        selection_inputs = WikiSelectionInputs(
+            pages=tuple(
+                WikiPageView(
+                    page_id=page.id,
+                    canonical_url=page.canonical_url,
+                    title=page.title,
+                    aliases=tuple(page.aliases_json),
+                    section_terms=tuple(page.section_terms_json),
+                )
+                for page in pages
+            ),
+            questions=tuple(
+                WikiQuestionView(
+                    question_id=str(question["id"]),
+                    question=str(question.get("question", "")),
+                    queries=tuple(question.get("queries", ())),
+                    priority=int(question["priority"]),
+                    source_budget=int(question["source_budget"]),
+                )
+                for question in questions
+            ),
+            terminal_page_ids=terminal_page_ids,
+        )
+        assignments = tuple(
+            WikiQueueSelection(
+                queue_id="",
+                inventory_page_id=assignment.page_id,
+                canonical_url=assignment.canonical_url,
+                title=pages_by_id[assignment.page_id].title,
+                question_ids=assignment.question_ids,
+                priority=assignment.priority,
+                score=assignment.score,
+            )
+            for assignment in select_wiki_pages(selection_inputs, rerank_scores)
+        )
         output: list[WikiQueueSelection] = []
         with Session(self.engine) as session, session.begin():
-            for value in sorted(
-                selected_by_page.values(),
-                key=lambda item: (
-                    int(item["priority"]),
-                    -int(item["score"]),
-                    item["page"].canonical_url,
-                ),
-            ):
-                page = value["page"]
-                question_ids = tuple(
-                    sorted(
-                        set(value["question_ids"]),
-                        key=lambda question_id: (
-                            question_priorities.get(question_id, 2**31 - 1),
-                            question_id,
-                        ),
-                    )
-                )
+            for assignment in assignments:
+                page = pages_by_id[assignment.inventory_page_id]
+                question_ids = assignment.question_ids
                 queue = session.scalar(
                     select(WikiPageQueue).where(
                         WikiPageQueue.workspace_id == workspace_id,
@@ -534,8 +593,8 @@ class WikiResearchFoundation:
                         workspace_id=workspace_id,
                         inventory_page_id=page.id,
                         question_ids_json=list(question_ids),
-                        priority=int(value["priority"]),
-                        score=int(value["score"]),
+                        priority=assignment.priority,
+                        score=assignment.score,
                         status="PENDING",
                         selected_at=self.clock(),
                     )
@@ -548,8 +607,8 @@ class WikiResearchFoundation:
                             question_id,
                         ),
                     )
-                    queue.priority = min(queue.priority, int(value["priority"]))
-                    queue.score = max(queue.score, int(value["score"]))
+                    queue.priority = min(queue.priority, assignment.priority)
+                    queue.score = max(queue.score, assignment.score)
                 output.append(
                     WikiQueueSelection(
                         queue_id=queue.id,
@@ -563,7 +622,7 @@ class WikiResearchFoundation:
                 )
         return tuple(output)
 
-    def should_defer_external_work(self, workspace_id: str) -> bool:
+    def pending_queue_count(self, workspace_id: str) -> int:
         with Session(self.engine) as session:
             pending = session.scalar(
                 select(func.count())
@@ -573,7 +632,25 @@ class WikiResearchFoundation:
                     WikiPageQueue.status.not_in(_TERMINAL_QUEUE_STATUSES),
                 )
             )
-            return bool(pending)
+        return int(pending or 0)
+
+    def should_defer_external_work(
+        self,
+        workspace_id: str,
+        *,
+        wiki_qualified: bool,
+        wiki_discovery_attempted: bool,
+        external_recovery_allowed: bool = False,
+    ) -> bool:
+        decision = decide_source_strategy(
+            SourceStrategyInputs(
+                wiki_qualified=wiki_qualified,
+                pending_wiki_pages=self.pending_queue_count(workspace_id),
+                wiki_discovery_attempted=wiki_discovery_attempted,
+                external_recovery_allowed=external_recovery_allowed,
+            )
+        )
+        return decision.outcome == "USE_WIKI_INVENTORY"
 
     def approved_inventory(
         self, profile_id: str | None, *, limit: int = 50

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,12 @@ from app.v2.models import (
 from app.v2.providers import ModelResponse, Usage
 from app.v2.research_runs import ResearchRunKernel
 from app.v2.search import SearchCandidate
-from app.v2.wiki import WikiResearchFoundation, parse_sitemap_xml
+from app.v2.wiki import (
+    SitemapEntry,
+    WikiResearchFoundation,
+    _bounded_inventory_entries,
+    parse_sitemap_xml,
+)
 from app.v2.workflow import ResearchWorkflow
 
 SCOPE = {
@@ -361,6 +367,34 @@ class PageAcquisition:
         self.blobs = blobs
         self.title_only = title_only
 
+    async def policy_snapshot(self, url, policy):
+        from urllib.parse import urlsplit
+
+        from app.v2.acquisition import AcquisitionCandidate, canonicalize_url
+
+        canonical = canonicalize_url(url)
+        host = urlsplit(canonical).hostname or ""
+        addresses = ("127.0.0.1",) if host in {"127.0.0.1", "localhost"} else (
+            "93.184.216.34",
+        )
+        return AcquisitionCandidate(
+            subject_id=url,
+            url=canonical,
+            resolved_addresses=addresses,
+            allow_private=policy.allow_private,
+        )
+
+    async def validate_url(self, url, policy):
+        from app.v2.acquisition import enforce_url_policy
+
+        candidate = await self.policy_snapshot(url, policy)
+        enforce_url_policy(
+            candidate.url,
+            candidate.resolved_addresses,
+            allow_private=policy.allow_private,
+        )
+        return candidate.url
+
     async def acquire(self, url, policy, *, source_class="SECONDARY", **kwargs):
         text = (
             "Fusion Engine"
@@ -561,9 +595,49 @@ def test_queue_dedupes_alias_section_matches_and_defers_external_work(
     assert [item.question_ids for item in selected] == [
         ("q-history", "q-gate"),
     ]
-    assert foundation.should_defer_external_work(workspace_id) is True
+    assert (
+        foundation.should_defer_external_work(
+            workspace_id,
+            wiki_qualified=True,
+            wiki_discovery_attempted=True,
+        )
+        is True
+    )
     with Session(engine) as session, session.begin():
         queue = session.scalar(select(WikiPageQueue))
         assert queue is not None
         queue.status = "ACQUIRED"
-    assert foundation.should_defer_external_work(workspace_id) is False
+    assert (
+        foundation.should_defer_external_work(
+            workspace_id,
+            wiki_qualified=True,
+            wiki_discovery_attempted=True,
+        )
+        is False
+    )
+
+
+def test_inventory_cap_does_not_keep_only_the_alphabetical_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wiki, "_MAX_INVENTORY_PAGES", 2)
+    entries = [
+        SitemapEntry("https://wiki.test/wiki/$20_NCR", None),
+        SitemapEntry("https://wiki.test/wiki/Alpha", None),
+        SitemapEntry("https://wiki.test/wiki/NCR_Heavy_Trooper", None),
+        SitemapEntry("https://wiki.test/wiki/Zulu", None),
+    ]
+    selected = {item.canonical_url for item in _bounded_inventory_entries(entries)}
+    hashed = {
+        item.canonical_url
+        for item in sorted(
+            entries,
+            key=lambda item: hashlib.sha256(item.canonical_url.encode()).hexdigest(),
+        )[:2]
+    }
+    alphabetical_prefix = {
+        item.canonical_url
+        for item in sorted(entries, key=lambda item: item.canonical_url)[:2]
+    }
+    assert selected == hashed
+    assert selected != alphabetical_prefix

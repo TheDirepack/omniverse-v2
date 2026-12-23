@@ -36,7 +36,7 @@ from app.v2.contracts import (
     TimelineScope,
 )
 from app.v2.domain import StepKind
-from app.v2.workflow import PROMPTS
+from app.v2.prompts import PROMPTS
 
 
 def scope() -> ResearchScope:

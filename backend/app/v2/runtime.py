@@ -22,6 +22,7 @@ from app.v2.blobs import BlobStore
 from app.v2.config import V2Config
 from app.v2.credentials import CredentialService, JsonCredentialStore
 from app.v2.db import create_sqlite_engine, validate_initialized_schema
+from app.v2.decision_models import build_decision_models
 from app.v2.logging import LoggingSettings, LoggingSettingsService, V2ServerLogger
 from app.v2.models import CredentialRef, Provider, Run
 from app.v2.preprocessing import MiniCPMPreprocessor
@@ -85,6 +86,7 @@ class V2Runtime:
         ocr=None,
         preprocessor=None,
         workflow=None,
+        decision_models=None,
         server_logger: V2ServerLogger | None = None,
     ) -> V2Runtime:
         config.validate()
@@ -147,6 +149,11 @@ class V2Runtime:
             if preprocessor is not None
             else {"available": False, "detail": "disabled by configuration"}
         )
+        models = decision_models or build_decision_models(config, client)
+        adapter_status["decision_models"] = {
+            "available": True,
+            "detail": config.decision_model_runtime,
+        }
         acquisition = AcquisitionService(
             engine,
             blobs,
@@ -157,6 +164,7 @@ class V2Runtime:
             ocr=ocr,
             preprocessor=preprocessor,
             logger=activity_logger,
+            decision_models=models,
         )
         if search_provider is None:
             search_providers = (DuckDuckGoSearch(client, logger=activity_logger),)
@@ -215,6 +223,7 @@ class V2Runtime:
                 timeout_seconds=config.http_timeout_seconds,
             ),
             logger=activity_logger,
+            decision_models=models,
         )
         run_cursor = {"last": None}
 

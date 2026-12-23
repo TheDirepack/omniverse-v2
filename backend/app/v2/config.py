@@ -129,6 +129,15 @@ class V2Config:
     qwen_model: str = "/home/max/Downloads/Qwen3.5-4B-IQ4_XS.gguf"
     qwen_context_window: int = 81_920
     qwen_remote_script: str = "/home/max/start-qwen35.sh"
+    decision_model_runtime: str = "stub"
+    decision_model_local_runtime: str = "ollama"
+    decision_model_base_url: str = "http://127.0.0.1:11434"
+    decision_model_api_key: str | None = None
+    decision_model_rerank_model: str = "rerank"
+    decision_model_embed_model: str = "embed"
+    decision_model_classify_model: str = "classify"
+    decision_model_entailment_model: str = "nli"
+    decision_model_timeout_seconds: float = 15.0
     log_path: str | None = None
     access_log_path: str = "logs/access.log"
     error_log_path: str = "logs/error.log"
@@ -248,6 +257,31 @@ class V2Config:
             qwen_remote_script=os.environ.get(
                 "OMNIVERSE_V2_QWEN_REMOTE_SCRIPT", "/home/max/start-qwen35.sh"
             ),
+            decision_model_runtime=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_RUNTIME", "stub"
+            ),
+            decision_model_local_runtime=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_LOCAL_RUNTIME", "ollama"
+            ),
+            decision_model_base_url=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_BASE_URL", "http://127.0.0.1:11434"
+            ),
+            decision_model_api_key=_str("OMNIVERSE_V2_DECISION_MODEL_API_KEY"),
+            decision_model_rerank_model=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_RERANK_MODEL", "rerank"
+            ),
+            decision_model_embed_model=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_EMBED_MODEL", "embed"
+            ),
+            decision_model_classify_model=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_CLASSIFY_MODEL", "classify"
+            ),
+            decision_model_entailment_model=os.environ.get(
+                "OMNIVERSE_V2_DECISION_MODEL_ENTAILMENT_MODEL", "nli"
+            ),
+            decision_model_timeout_seconds=float(
+                os.environ.get("OMNIVERSE_V2_DECISION_MODEL_TIMEOUT_SECONDS", "15")
+            ),
             log_path=_str("OMNIVERSE_V2_LOG_PATH"),
             access_log_path=os.environ.get(
                 "OMNIVERSE_V2_ACCESS_LOG_PATH", "logs/access.log"
@@ -276,6 +310,14 @@ class V2Config:
             raise ValueError("Qwen context window must be positive")
         if self.cache_ttl_seconds <= 0:
             raise ValueError("cache_ttl_seconds must be positive")
+        if self.decision_model_runtime not in {"stub", "local", "hosted"}:
+            raise ValueError("decision model runtime must be stub, local, or hosted")
+        if self.decision_model_timeout_seconds <= 0:
+            raise ValueError("decision model timeout must be positive")
+        if self.decision_model_runtime in {"local", "hosted"} and not (
+            self.decision_model_base_url
+        ):
+            raise ValueError("decision model base URL is required")
         if self.require_loopback and self.bind_host not in {
             "127.0.0.1",
             "::1",

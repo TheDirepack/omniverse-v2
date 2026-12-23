@@ -3,6 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from app.kernel.decisions.run_transition import (
+    LEGAL_TRANSITIONS as KERNEL_LEGAL_TRANSITIONS,
+)
+from app.kernel.decisions.run_transition import (
+    legal_transition as kernel_legal_transition,
+)
+
 ACYCLIC_RELATION_TYPES = frozenset({"IS_A", "INSTANCE_OF"})
 
 
@@ -42,34 +49,13 @@ TERMINAL_STATUSES = frozenset(
 )
 
 LEGAL_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
-    RunStatus.PENDING: frozenset(
-        {RunStatus.RUNNING, RunStatus.CANCELLING, RunStatus.CANCELLED}
-    ),
-    RunStatus.RUNNING: frozenset(
-        {
-            RunStatus.WAITING_RETRY,
-            RunStatus.WAITING_INPUT,
-            RunStatus.CANCELLING,
-            RunStatus.CANCELLED,
-            RunStatus.SUCCEEDED,
-            RunStatus.FAILED,
-        }
-    ),
-    RunStatus.WAITING_RETRY: frozenset(
-        {RunStatus.RUNNING, RunStatus.CANCELLING, RunStatus.CANCELLED, RunStatus.FAILED}
-    ),
-    RunStatus.WAITING_INPUT: frozenset(
-        {RunStatus.RUNNING, RunStatus.CANCELLING, RunStatus.CANCELLED, RunStatus.FAILED}
-    ),
-    RunStatus.CANCELLING: frozenset({RunStatus.CANCELLED, RunStatus.FAILED}),
-    RunStatus.CANCELLED: frozenset(),
-    RunStatus.SUCCEEDED: frozenset(),
-    RunStatus.FAILED: frozenset(),
+    RunStatus(current): frozenset(RunStatus(target) for target in targets)
+    for current, targets in KERNEL_LEGAL_TRANSITIONS.items()
 }
 
 
 def legal_transition(current: RunStatus, target: RunStatus) -> bool:
-    return target in LEGAL_TRANSITIONS[current]
+    return kernel_legal_transition(current.value, target.value)
 
 
 class GraphCycleError(ValueError):

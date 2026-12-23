@@ -55,8 +55,11 @@ or real-world research quality. See the [V2 audit report](docs/AUDIT_V2.md).
 ## Architecture Highlights
 
 The deployed application is `backend/app/v2/`; `backend/app/main.py` delegates
-to the V2 application factory.
+to the V2 application factory. The from-scratch decision kernel lives in
+`backend/app/kernel/`. See [docs/architecture/ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md).
 
+- **Decision models**: promotion, completion, routing, source strategy, and run
+  transitions are explicit, testable policies. Models propose; policy decides.
 - **Research workflow**: durable run kernel with inventory, planning, search,
   acquisition, extraction, synthesis, audit, integration, and completion steps.
 - **Persistence**: one Alembic-managed SQLite database plus blob and protected

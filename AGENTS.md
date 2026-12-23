@@ -6,8 +6,8 @@ Research-first fictional-universe knowledge system. The deployed application use
 
 - **Entrypoint:** `backend/app/main.py` imports `create_app` from `backend/app/v2/main.py`.
 - **Current runtime:** `backend/app/v2/`. The factory builds `V2Runtime`, serves static files, mounts unversioned HTML/HTMX views, and mounts the `/api/v2/` JSON router.
-- **Legacy material:** `backend/app/api/`, `backend/app/views/`, `backend/app/services/`, `backend/app/workflow/`, and related templates remain in the repository as V1 source. They are not the deployed V2 runtime. Do not remove them unless a task explicitly requires it.
-- **Canonical references:** Start with `docs/CODEMAPS_V2/INDEX.md`. `docs/CODEMAPS/` documents historical V1 only.
+- **Kernel split:** `backend/app/kernel/decisions/` holds deterministic domain policy rules. `backend/app/kernel/ml/` holds ML decision-model ports for rerankers, classifiers, and entailment scorers. The in-memory research loop lives in `backend/app/kernel/research/`. Autoregressive LLMs stay on planning, extraction, synthesis, and ambiguous audit.
+- **Canonical references:** Start with `docs/architecture/ARCHITECTURE.md` for the overhaul, then `docs/CODEMAPS_V2/INDEX.md` for the deployed V2 runtime.
 
 ## Commands
 
@@ -29,6 +29,7 @@ Research-first fictional-universe knowledge system. The deployed application use
 - **Venues**: `backend/.venv/` or `backend/venv/`
 - **Env file**: `backend/.env.local` (not `.env` at root)
 - **Runtime package**: `backend/app/v2/` holds configuration, runtime composition, persistence, acquisition, routing, workflow, worker, API, and views.
+- **Kernel package**: `backend/app/kernel/` holds decision models and the simplified research loop. Keep new policy logic there; keep IO in adapters.
 - **Templates**: V2 views render templates from `backend/app/templates/`.
 - **Persistence**: V2 uses one Alembic-managed SQLite database, blobs, and protected credential storage under `backend/data/`.
 - **API**: JSON endpoints use `/api/v2/`; HTML and HTMX routes are unversioned.

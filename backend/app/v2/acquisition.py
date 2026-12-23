@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.v2.blobs import BlobStore
 from app.v2.config import cache_ttl_seconds
+from app.v2.decision_models import rerank_selected_passages
 from app.v2.logging import redact
 from app.v2.models import AcquisitionCache, Source, SourceRevision, ToolEvent
 from app.v2.pipeline_debug import capture as debug_capture
@@ -33,6 +34,14 @@ from app.v2.preprocessing import PreprocessingStatus, preprocess_document
 
 class UrlPolicyError(ValueError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class AcquisitionCandidate:
+    subject_id: str
+    url: str
+    resolved_addresses: tuple[str, ...] = ()
+    allow_private: bool = False
 
 
 class NonSuccessResponseError(UrlPolicyError):
@@ -296,7 +305,7 @@ class ImageOcrAdapter:
     def __init__(
         self,
         *,
-        executable: str | None | object = ...,
+        executable: str | object | None = ...,
         max_bytes: int = 10_000_000,
         max_pixels: int = 25_000_000,
         timeout_seconds: float = 15.0,
@@ -415,7 +424,7 @@ class HttpxTransport:
 def canonicalize_url(url: str) -> str:
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if (
         scheme not in {"http", "https"}
         or not host
@@ -425,12 +434,17 @@ def canonicalize_url(url: str) -> str:
         raise UrlPolicyError(
             "URL must be an absolute http/https URL without credentials"
         )
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+    netloc_host = f"[{host}]" if host_ip is not None and host_ip.version == 6 else host
     port = parsed.port
-    netloc = host
+    netloc = netloc_host
     if port is not None and not (
         (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     ):
-        netloc = f"{host}:{port}"
+        netloc = f"{netloc_host}:{port}"
     return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, ""))
 
 
@@ -439,21 +453,82 @@ def _policy_hash(policy: AcquisitionPolicy) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-async def _validate_url(url: str, resolver: Resolver, policy: AcquisitionPolicy) -> str:
+async def _resolve_candidate(
+    url: str, resolver: Resolver, policy: AcquisitionPolicy
+) -> AcquisitionCandidate:
     canonical = canonicalize_url(url)
     host = urlsplit(canonical).hostname
     assert host is not None
     addresses = await resolver.resolve(host)
     if not addresses:
         raise UrlPolicyError("host did not resolve")
-    for address in addresses:
+    return AcquisitionCandidate(
+        subject_id=url,
+        url=canonical,
+        resolved_addresses=tuple(addresses),
+        allow_private=policy.allow_private,
+    )
+
+
+def _blocked_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        address.is_multicast
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_unspecified
+        or not address.is_global
+    )
+
+
+def enforce_url_policy(
+    url: str,
+    resolved_addresses: tuple[str, ...],
+    *,
+    allow_private: bool = False,
+) -> None:
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise UrlPolicyError(
+            "URL must be an absolute http/https URL without credentials"
+        )
+    if parts.username or parts.password:
+        raise UrlPolicyError(
+            "URL must be an absolute http/https URL without credentials"
+        )
+    host = (parts.hostname or "").rstrip(".")
+    if not host:
+        raise UrlPolicyError(
+            "URL must be an absolute http/https URL without credentials"
+        )
+    if host.lower() in {"localhost", "localhost.localdomain"} and not allow_private:
+        raise UrlPolicyError("URL resolves to a non-public address")
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+    if host_ip is not None and not allow_private and _blocked_address(host_ip):
+        raise UrlPolicyError("URL resolves to a non-public address")
+    if not resolved_addresses:
+        raise UrlPolicyError("host did not resolve")
+    for address in resolved_addresses:
         try:
-            ip = ipaddress.ip_address(address)
+            parsed = ipaddress.ip_address(address)
         except ValueError as error:
             raise UrlPolicyError("resolver returned an invalid address") from error
-        if not policy.allow_private and not ip.is_global:
+        if not allow_private and _blocked_address(parsed):
             raise UrlPolicyError("URL resolves to a non-public address")
-    return canonical
+
+
+async def _validate_url(url: str, resolver: Resolver, policy: AcquisitionPolicy) -> str:
+    candidate = await _resolve_candidate(url, resolver, policy)
+    enforce_url_policy(
+        candidate.url,
+        candidate.resolved_addresses,
+        allow_private=candidate.allow_private,
+    )
+    return candidate.url
 
 
 class AcquisitionService:
@@ -470,6 +545,7 @@ class AcquisitionService:
         preprocessor: Any | None = None,
         clock=None,
         logger=None,
+        decision_models=None,
     ) -> None:
         self.engine = engine
         self.blobs = blobs
@@ -479,6 +555,7 @@ class AcquisitionService:
         self.ocr = ocr
         self.pdf = pdf
         self.preprocessor = preprocessor
+        self.decision_models = decision_models
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.logger = logger
 
@@ -507,6 +584,11 @@ class AcquisitionService:
             )
         except Exception:
             pass
+
+    async def policy_snapshot(
+        self, url: str, policy: AcquisitionPolicy
+    ) -> AcquisitionCandidate:
+        return await _resolve_candidate(url, self.resolver, policy)
 
     async def validate_url(self, url: str, policy: AcquisitionPolicy) -> str:
         return await _validate_url(url, self.resolver, policy)
@@ -1051,6 +1133,11 @@ class AcquisitionService:
             exact_phrases=exact_phrases,
             section_hints=section_hints,
         )
+        if self.decision_models is not None:
+            query = " ".join((*keywords, *exact_phrases, *section_hints))
+            deterministic = await rerank_selected_passages(
+                deterministic, query, self.decision_models.reranker
+            )
         debug_capture(
             stage="analytical_filter",
             url=canonical,

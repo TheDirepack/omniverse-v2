@@ -1,6 +1,8 @@
 # Omniverse V2 Codemaps
 
 These source-backed codemaps describe the current V2 runtime in `backend/app/v2/`.
+The decision-model overhaul is documented in [`docs/architecture/ARCHITECTURE.md`](../architecture/ARCHITECTURE.md);
+kernel policies live in `backend/app/kernel/`.
 
 | Map | Contents |
 |---|---|

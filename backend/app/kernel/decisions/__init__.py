@@ -1,4 +1,8 @@
-"""Pure decision models used by the kernel and the current V2 runtime."""
+"""Deterministic domain policy rules used by the kernel and V2 runtime.
+
+These functions are hard canon and research-control rules. They are not ML
+decision models and they are not autoregressive language models.
+"""
 
 from app.kernel.decisions.audit import (
     AuditAggregationInputs,

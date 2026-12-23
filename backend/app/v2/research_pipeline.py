@@ -41,6 +41,11 @@ from app.v2.contracts import (
     SummaryOutput,
     SynthesizerOutput,
 )
+from app.v2.decision_models import (
+    classify_scope,
+    contradicted,
+    score_entailment,
+)
 from app.v2.domain import GraphEdge, RunOutcome, StepKind, ensure_valid_graph
 from app.v2.models import (
     AuditDecisionRecord,
@@ -214,6 +219,32 @@ class ResearchPipelineMixin:
                     rejection_reason = "CONTINUITY_OUT_OF_SCOPE"
                 if rejection_reason is None and fragment.support_role == "LEAD_ONLY":
                     rejection_reason = "LEAD_ONLY_NOT_EVIDENCE"
+                if rejection_reason is None and self.decision_models is not None:
+                    scope = self._scope(lease)
+                    classification = await classify_scope(
+                        fragment.exact_excerpt,
+                        " ".join(
+                            (
+                                lease.world_id,
+                                str(scope.get("continuity", "")),
+                                str(scope.get("era_or_timepoint", "")),
+                                " ".join(scope.get("subject_ids", ())),
+                            )
+                        ),
+                        self.decision_models.classifier,
+                    )
+                    if classification.label == "OUT_OF_SCOPE":
+                        rejection_reason = "SCOPE_CLASSIFIER"
+                    elif classification.label == "LEAD_ONLY":
+                        rejection_reason = "LEAD_ONLY_NOT_EVIDENCE"
+                    else:
+                        entailment = await score_entailment(
+                            fragment.exact_excerpt,
+                            fragment.normalized_statement,
+                            self.decision_models.entailment,
+                        )
+                        if contradicted(entailment):
+                            rejection_reason = "CLAIM_NOT_ENTAILED"
                 if rejection_reason is not None:
                     rejection = {
                         "fragment_id": fragment.fragment_id,
@@ -291,6 +322,44 @@ class ResearchPipelineMixin:
                 "Published reusable source-backed workspace knowledge",
                 data=item,
             )
+
+    async def _audit_entailment_scores(
+        self, raw: dict[str, Any], evidence_rows
+    ) -> list[dict[str, Any]]:
+        if self.decision_models is None:
+            return []
+        excerpts = {
+            fragment.id: fragment.exact_excerpt
+            for fragment, _revision, _source in evidence_rows
+        }
+        scores: list[dict[str, Any]] = []
+        for proposal in raw.get("proposals", []):
+            fields = proposal.get("fields", {})
+            evidence = proposal.get("field_evidence", {})
+            for name, value in fields.items():
+                links = evidence.get(name, {})
+                supporting = links.get("supporting", ())
+                premise = " ".join(
+                    excerpts[fragment_id]
+                    for fragment_id in supporting
+                    if fragment_id in excerpts
+                )
+                if not premise:
+                    continue
+                scored = await score_entailment(
+                    premise, str(value), self.decision_models.entailment
+                )
+                scores.append(
+                    {
+                        "assertion_id": f"{proposal['proposal_id']}:{name}",
+                        "label": scored.label,
+                        "entailment": scored.entailment,
+                        "contradiction": scored.contradiction,
+                        "neutral": scored.neutral,
+                        "ambiguous": scored.ambiguous,
+                    }
+                )
+        return scores
 
     def _evidence_items(self, fragment_ids: list[str]) -> tuple[EvidenceItem, ...]:
         with Session(self.engine) as session:
@@ -476,6 +545,8 @@ class ResearchPipelineMixin:
                 if fragment.support_role == "CONTRADICTS"
             ],
         }
+        nli_scores = await self._audit_entailment_scores(raw, evidence_rows)
+        audit_context["nli_scores"] = nli_scores
         output = await self._model_call(
             lease,
             task="research.audit",
@@ -518,7 +589,17 @@ class ResearchPipelineMixin:
             ).model_dump(mode="json")
             for decision in output.decisions
         ]
-        return self._save(lease, audit={"decisions": decisions})
+        contradicted_ids = {
+            item["assertion_id"]
+            for item in nli_scores
+            if item.get("label") == "CONTRADICTION"
+            and float(item.get("contradiction", 0.0)) >= 0.55
+        }
+        for decision in decisions:
+            if decision.get("assertion_id") in contradicted_ids:
+                decision["verdict"] = "CONTRADICTED"
+                decision["reason_code"] = "NLI_CONTRADICTION"
+        return self._save(lease, audit={"decisions": decisions, "nli_scores": nli_scores})
 
     async def _integrate(self, lease) -> dict[str, Any]:
         with Session(self.engine) as session:

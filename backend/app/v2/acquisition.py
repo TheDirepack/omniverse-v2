@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.v2.blobs import BlobStore
 from app.v2.config import cache_ttl_seconds
+from app.v2.decision_models import rerank_selected_passages
 from app.v2.logging import redact
 from app.v2.models import AcquisitionCache, Source, SourceRevision, ToolEvent
 from app.v2.pipeline_debug import capture as debug_capture
@@ -544,6 +545,7 @@ class AcquisitionService:
         preprocessor: Any | None = None,
         clock=None,
         logger=None,
+        decision_models=None,
     ) -> None:
         self.engine = engine
         self.blobs = blobs
@@ -553,6 +555,7 @@ class AcquisitionService:
         self.ocr = ocr
         self.pdf = pdf
         self.preprocessor = preprocessor
+        self.decision_models = decision_models
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.logger = logger
 
@@ -1130,6 +1133,11 @@ class AcquisitionService:
             exact_phrases=exact_phrases,
             section_hints=section_hints,
         )
+        if self.decision_models is not None:
+            query = " ".join((*keywords, *exact_phrases, *section_hints))
+            deterministic = await rerank_selected_passages(
+                deterministic, query, self.decision_models.reranker
+            )
         debug_capture(
             stage="analytical_filter",
             url=canonical,

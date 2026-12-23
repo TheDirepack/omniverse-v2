@@ -6,7 +6,7 @@ Research-first fictional-universe knowledge system. The deployed application use
 
 - **Entrypoint:** `backend/app/main.py` imports `create_app` from `backend/app/v2/main.py`.
 - **Current runtime:** `backend/app/v2/`. The factory builds `V2Runtime`, serves static files, mounts unversioned HTML/HTMX views, and mounts the `/api/v2/` JSON router.
-- **Decision kernel:** `backend/app/kernel/` is the from-scratch foundation. Pure decision models live in `backend/app/kernel/decisions/`; the in-memory research loop lives in `backend/app/kernel/research/`. V2 currently calls these models for run transitions, evidence eligibility, promotion source policy, completion, gap loops, wiki deferral, and route-candidate selection.
+- **Kernel split:** `backend/app/kernel/decisions/` holds deterministic domain policy rules. `backend/app/kernel/ml/` holds ML decision-model ports for rerankers, classifiers, and entailment scorers. The in-memory research loop lives in `backend/app/kernel/research/`. Autoregressive LLMs stay on planning, extraction, synthesis, and ambiguous audit.
 - **Canonical references:** Start with `docs/architecture/ARCHITECTURE.md` for the overhaul, then `docs/CODEMAPS_V2/INDEX.md` for the deployed V2 runtime.
 
 ## Commands

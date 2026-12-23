@@ -1,9 +1,18 @@
-# Omniverse architecture: decision-model foundation
+# Omniverse architecture: three-way model split
 
 This document is the source of truth for the from-scratch architectural overhaul.
-The deployed application is still `backend/app/v2/`. The new foundation lives in
-`backend/app/kernel/` and owns genuine domain judgment: canon, evidence,
-research completion, gap loops, source strategy, and wiki page selection.
+The deployed application is still `backend/app/v2/`. The foundation in
+`backend/app/kernel/` separates three responsibilities that earlier passes
+collapsed into one name:
+
+1. **Deterministic policy and invariants** — hard rules and validators.
+2. **ML decision models** — discriminative rerankers, classifiers, and NLI /
+   entailment scorers.
+3. **Autoregressive LLMs** — generative planning, extraction, synthesis, and
+   ambiguous adjudication.
+
+"Decision model" in this overhaul means the second class: fast scored ML
+models, not Python policy functions and not chat LLMs.
 
 ## Distilled goals
 
@@ -48,18 +57,12 @@ problems are structural:
 |---|---|---|
 | God modules | `workflow.py` is now the scout/acquire executor; extract through complete live in `research_pipeline.py`. `views.py` (~1,900) and `acquisition.py` (~1,400) still concentrate HTTP and presentation | Decisions, SQL, prompts, retries, and HTTP previously lived together |
 | Implicit policy | Promotion, completion, wiki-first deferral, routing skips, and gap loops were inline conditionals | Behavior is hard to test without the whole runtime |
+| Wrong model for the job | Token overlap chose wiki pages and passages; generative LLMs were asked to do scored selection | Live runs kept headers, infoboxes, and weak leads |
 | Scattered state | Run kernel, workflow checkpoints, wiki queues, provider health, and UI persistence each encode control flow | Recovery and completion are difficult to reason about |
 | Documentation drift | `docs/rebuild/`, `docs/RECONSTRUCTION_GUIDE/`, `docs/CODEMAPS_V2/`, and archive notes disagree about what is current | Agents and humans reconstruct the wrong system |
 | Product miss | Offline tests pass; the 2026-09-07 live audit never reached COMPLETE with accepted canon | Passing steps is not the same as answering the research goal |
-| Repo hygiene | `.superpowers/` local brainstorm state was tracked even though `.gitignore` already excluded it | Local agent state does not belong in git |
-
-V2 already had a few decision-like helpers (`legal_transition`,
-`evaluate_completion`, evidence eligibility). They were exceptions. Most control
-flow was still imperative and mixed with IO.
 
 ## Target architecture
-
-Rebuild around a small kernel:
 
 ```text
 Operator / HTMX / API
@@ -68,52 +71,44 @@ Operator / HTMX / API
 Application commands and queries
         |
         v
-Research kernel  ---- ports ----> acquisition, models, persistence, logs
+Research kernel / V2 pipeline
+        |
+        +--> Deterministic policy and invariants
+        +--> ML decision models (rerank / classify / NLI)
+        +--> Autoregressive LLMs (plan / extract / synthesize / adjudicate)
         |
         v
-Decision models (pure domain policy)
+Adapters: acquisition, local or hosted ML servers, providers, SQLite, logs
 ```
 
-### Boundary
+### Responsibility matrix
 
-Decision models are only for genuine domain judgment and research policy.
-Security guardrails, provider operational plumbing, raw substring checks, and
-mechanical lifecycle plumbing belong in adapters and validators.
+| Stage | Deterministic policy and invariants | ML decision models | Autoregressive LLMs |
+|---|---|---|---|
+| URL acquisition | SSRF, DNS, URL parsing, credentials, redirects in `v2/acquisition.py` | — | — |
+| Wiki page selection | Token-overlap recall, source budget, queue writes | Rerank recalled pages against the question | — |
+| Open-search leads | Persist leads and ranks | Rerank title/URL against the question | — |
+| Passage selection | HTML/text split, locator provenance, heading expansion | Rerank passages; prefer body text over headers/infoboxes | MiniCPM readability only, never evidence |
+| Planning | Persist the plan | — | Decompose the brief into questions and gap queries |
+| Extraction | Exact excerpt substring, locator, revision, continuity equality | Scope/relevance classification; claim-vs-excerpt NLI | Structured claim extraction from messy prose |
+| Synthesis | Evidence routing by recorded scope fields | Drop non-entailed or out-of-scope fragments before synthesis | Turn accepted evidence into structured canon proposals |
+| Audit | Aggregate field verdicts; promotion source policy | Entailment/contradiction scores attached to each field | Adjudicate only ambiguous or conflicting NLI/policy scores |
+| Promotion / completion / gaps | `decide_promotion`, `decide_source_policy`, `decide_completion`, `decide_gap_loop` | — | Cannot mark a run complete |
+| Runtime plumbing | Leases, retries, legal transitions, SQLite, credentials | — | Provider calls only through routing adapters |
 
-| Concern | Home |
-|---|---|
-| Canon promotion, evidence eligibility, source policy, evidence routing, audit aggregation | `backend/app/kernel/decisions/` |
-| Completion, gap-loop continuation, wiki-first source strategy, wiki page selection | `backend/app/kernel/decisions/` |
-| SSRF, DNS, IP classification, URL parsing, credentials in URLs, redirect re-validation | `backend/app/v2/acquisition.py` (`UrlPolicyError`) |
-| Provider cooldowns, credentials, adapter presence, context windows, structured-output failures | `backend/app/v2/routing.py` |
-| Exact-excerpt membership and locator checks | validators in `research_pipeline.py` and the research kernel |
-| Run-status legality | `LEGAL_TRANSITIONS` / `legal_transition` |
-| Retries, leases, cancellation, SQLite writes, HTTP, model calls | adapters and the V2 runtime |
+Rationale:
 
-Rules:
+- Deterministic rules are inspectable, fail closed, and must not be sampled.
+- Discriminative models score many candidates quickly and are the right tool
+  for ranking and verification.
+- Autoregressive models are reserved for generation and for cases where the
+  discriminative scores are neutral or conflicting.
 
-1. **Decision models are pure domain policy.** Inputs are explicit snapshots.
-   A model returns a `Decision` with `subject_id`, `destination`, and stable
-   reason codes. Callers iterate those placements. They do not wrap mechanical
-   checks in a `DecisionBatch`.
-2. **Execution stays behind ports and adapters.** Discovery, DNS, fetching,
-   model calls, parsing, credential resolution, and SQLite writes run in IO
-   adapters. Fetching happens only after the acquisition adapter accepts the
-   URL.
-3. **Models propose; policy promotes.** Audit verdicts are inputs to promotion,
-   not canon writes.
-4. **Completion is a policy, not a summary.** Unresolved questions, missing
-   provenance, missing canon, open conflicts, duplicate promotions, and
-   verify-time rejections keep a run PARTIAL.
-5. **One durable store.** SQLite remains authoritative. Blobs stay
-   content-addressed. Secrets stay write-only.
-6. **Migrate by slice.** The V2 runtime keeps serving the UI while domain
-   slices move behind kernel decisions. Security and transport stay in
-   adapters throughout that migration.
+### Deterministic policy rules
 
-### Decision models in this pass
+These live in `backend/app/kernel/decisions/` and are **not** ML decision models:
 
-| Model | Question it answers | Typical outcomes |
+| Rule | Question it answers | Typical outcomes |
 |---|---|---|
 | `evidence_eligibility` | Can this fragment support this field in this scope? | `ELIGIBLE`, `INELIGIBLE` |
 | `source_policy` | Are the cited sources eligible and independent enough? | `ACCEPT`, `REJECT` |
@@ -122,42 +117,75 @@ Rules:
 | `completion` | Is the research goal actually met? | `COMPLETE`, `PARTIAL` |
 | `gap_loop` | Continue, record unknowns, or stop? | `CONTINUE`, `RECORD_UNKNOWNS`, `STOP_*` |
 | `source_strategy` | Wiki inventory, wiki discovery, or open search? | `USE_WIKI_INVENTORY`, `DISCOVER_WIKI`, `ALLOW_SEARCH`, `STOP_WIKI_ONLY` |
-| `select_wiki_pages` | Which inventory pages answer which questions? | page assignments with question IDs, priority, and score |
-| `evidence_routing` | Where does each fragment go? | `SUPPORT`, `QUALIFY`, `CONTRADICT`, `LEAD`, `REJECT` |
+| `select_wiki_pages` | Which recalled pages fill each question budget? | page assignments |
+| `evidence_routing` | Where does each fragment go by recorded scope fields? | `SUPPORT`, `QUALIFY`, `CONTRADICT`, `LEAD`, `REJECT` |
 
-`resolve_question_ids` is a plain helper that maps accepted evidence back to
-planned questions. `legal_transition` is a boolean table lookup. Neither is a
-decision model.
+`resolve_question_ids` and `legal_transition` are plain helpers.
 
-### What decision models cannot do
+### ML decision-model ports
 
-Decision models select and place domain items. They do not:
+`backend/app/kernel/ml/` defines:
 
-- fetch URLs, resolve DNS, parse URLs, or classify IP addresses;
-- filter provider candidates, cooldowns, credentials, or context windows;
-- check that an excerpt is a substring of a source body;
-- retry, lease, cancel, or advance run lifecycle state;
-- call language models for planning, extraction, synthesis, or audit;
-- parse HTML, PDFs, or images;
-- resolve credentials or write SQLite/blob state;
-- render HTMX or own worker leases.
+- `RerankerPort.rerank(query, candidates) -> scores`
+- `ClassifierPort.classify(text, labels, context) -> label`
+- `EntailmentPort.score(premise, hypothesis) -> entailment / contradiction / neutral`
 
-Those remain ports, adapters, and validators. After they return a snapshot, the
-next domain decision places evidence, sources, proposals, and questions.
+V2 adapters in `backend/app/v2/decision_models.py`:
+
+- **Local:** Ollama / llama.cpp / vLLM. Tries `/v1/rerank`, then `/v1/embeddings`,
+  then Ollama `/api/embed`. Classification and NLI use `/v1/classify` and
+  `/v1/entailment` when present, otherwise rerank label hypotheses.
+- **Hosted:** Cohere/Jina-compatible `/v1/rerank`, `/v1/classify`, and
+  `/v1/entailment`.
+- **Stub:** offline lexical stand-in so `./test.sh` never needs a model server.
+
+Configuration:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OMNIVERSE_V2_DECISION_MODEL_RUNTIME` | `stub` | `stub`, `local`, or `hosted` |
+| `OMNIVERSE_V2_DECISION_MODEL_LOCAL_RUNTIME` | `ollama` | `ollama`, `llamacpp`, or `vllm` |
+| `OMNIVERSE_V2_DECISION_MODEL_BASE_URL` | `http://127.0.0.1:11434` | local or hosted base URL |
+| `OMNIVERSE_V2_DECISION_MODEL_API_KEY` | unset | hosted bearer token |
+| `OMNIVERSE_V2_DECISION_MODEL_RERANK_MODEL` | `rerank` | reranker model name |
+| `OMNIVERSE_V2_DECISION_MODEL_EMBED_MODEL` | `embed` | local embedding model |
+| `OMNIVERSE_V2_DECISION_MODEL_CLASSIFY_MODEL` | `classify` | classifier model |
+| `OMNIVERSE_V2_DECISION_MODEL_ENTAILMENT_MODEL` | `nli` | hosted NLI model |
+
+If a live adapter fails, the runtime falls back to the stub so ranking degrades
+to lexical scores instead of aborting the run.
+
+### What each class cannot do
+
+Deterministic policy does not fetch, embed, or generate.
+
+ML decision models do not:
+
+- fetch URLs, resolve DNS, or parse HTML;
+- write canon or mark completion;
+- replace exact-excerpt grounding;
+- invent claims.
+
+Autoregressive LLMs do not:
+
+- enforce SSRF or source policy;
+- serve as the primary ranker for pages, leads, or passages;
+- override a clear NLI contradiction.
 
 ### Package layout
 
 ```text
 backend/app/kernel/
-  decisions/          # pure domain policies
+  decisions/          # deterministic domain policy rules
+  ml/                 # rerank / classify / entailment ports and stub
   research/           # in-memory research loop and ports
-  __main__.py         # deterministic demonstration
 backend/app/v2/
-  workflow.py         # run lifecycle, scout, acquire
-  research_pipeline.py  # extract, synthesize, audit, integrate, complete
-  acquisition.py      # URL policy, DNS, fetch, redirects
-  routing.py          # provider candidate filtering and fallback
-  prompts.py / workflow_support.py
+  decision_models.py  # local, hosted, and fallback HTTP adapters
+  workflow.py         # run lifecycle, scout, acquire, lead rerank
+  research_pipeline.py
+  acquisition.py      # URL policy plus passage rerank
+  wiki.py             # inventory plus page rerank
+  routing.py          # generative provider routing
 ```
 
 The in-memory kernel is runnable without providers or SQLite:
@@ -168,104 +196,47 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.kernel
 
 ## What this pass implements
 
-- A from-scratch kernel with typed domain decision models and a research loop.
-- V2 evidence eligibility, source policy, completion, gap-loop continuation,
-  wiki selection, audit aggregation, and field promotion call those models.
-- Acquisition URL policy, including IPv6 brackets, multicast, loopback, and
-  redirect re-validation, lives in `v2/acquisition.py`.
-- Provider candidate filtering lives in `v2/routing.py`.
-- Exact-excerpt grounding is a validator next to the locator check.
-- Canon policy `source_ranks` feed `SourcePolicy` so rank names such as INDEX
-  participate in source eligibility; LEAD remains ineligible.
-- Focused unit tests for the domain models, the research kernel, and the
-  acquisition adapter.
-- This architecture record and a follow-up roadmap.
-- Removal of tracked `.superpowers/` local state.
-
-The deployed HTTP/HTMX application still serves the same surfaces. The
-acquisition adapter fails closed on DNS, credentials, multicast, and private
-addresses. V2 synthesis uses the same grounding validator and evidence-routing
-contract, gap loops keep durable canon and accumulated fragments, and IPv6
-literals stay bracketed through canonicalization.
+- Deterministic policy rules remain in the kernel and are named as such.
+- ML decision-model ports, a local adapter, a hosted adapter, and an offline stub.
+- Wiki page rerank, lead rerank, and passage rerank in the V2 pipeline.
+- Scope classification and claim-vs-excerpt NLI in extraction, synthesis, and audit.
+- The research kernel uses the same stub ports for rerank, classification, and NLI.
+- Architecture record, adapter-contract tests, and kernel/pipeline tests.
 
 ## Live COMPLETE blockers
 
-The 2026-09-07 live audit never reached COMPLETE. This pass addresses the
-kernel and acquisition-quality defects that can be fixed offline:
+The 2026-09-07 live audit never reached COMPLETE. Offline work now includes
+passage and lead rerank, but live COMPLETE still needs:
 
-- Wiki inventory no longer keeps only the alphabetical prefix of a sitemap.
-- Passage selection prefers body text over titles and headings.
-- Excerpt grounding sits next to locator validation; fail-closed DNS and URL
-  policy sit in the acquisition adapter; source-policy checks stay in the
-  kernel.
-
-Live COMPLETE remains blocked until an authorized run proves all of the
-following against current provider configuration:
-
-- Default routing no longer depends on retired models or incompatible API
-  versions.
-- HTTP 503 and structured-output failures recover through the configured
-  fallback chain.
-- Question-relevant wiki pages are acquired, and selected passages contain
-  extractable body evidence rather than headers or infobox-only windows.
-- The completion decision is `COMPLETE` with accepted canon and retrievable
-  provenance.
-
-Offline tests do not substitute for that live gate.
+- Current provider models and recovery from HTTP 503s.
+- A configured local or hosted reranker if lexical stub scores are not enough.
+- Question-relevant wiki pages and body-passage evidence.
+- A completion decision of `COMPLETE` with retrievable provenance.
 
 ## Cutover off `backend/app/v2/`
 
-The kernel becomes the runtime only after V2 IO is behind ports:
-
-1. **SQLite adapter.** Implement `ResearchPorts` plus run/lease storage on the
-   existing Alembic database. Decision models still receive snapshots; the
-   adapter writes effects after each domain pass.
-2. **Acquisition adapter.** Keep URL canonicalization, DNS, SSRF blocking, and
-   redirect re-validation in the adapter. `discover` returns `SourceCandidate`
-   snapshots. `acquire` fetches only URLs the adapter has already accepted.
-3. **Provider adapter.** Routing loads candidate and credential snapshots,
-   skips ineligible candidates with the existing log codes, then calls
-   provider adapters for the remaining candidates.
-4. **Model-role adapter.** Plan, extract, synthesize, and audit remain LLM
-   ports. Excerpt membership stays a validator. Evidence routing, promotion,
-   and completion stay kernel decisions.
-5. **HTMX adapter.** Views read query projections of runs, evidence, canon,
-   gaps, and logs. They do not decide promotion or completion.
-6. **Delete the split brain.** After those adapters serve the UI, retire
-   `workflow.py` orchestration and keep `backend/app/v2/` only as adapter
-   modules or remove it.
+1. **SQLite adapter.** Persist runs, evidence, and canon after each stage.
+2. **Acquisition adapter.** Keep URL policy in the adapter; rerank passages after deterministic selection.
+3. **ML decision adapter.** Keep local and hosted rerank/classify/NLI behind the kernel ports.
+4. **Provider adapter.** Autoregressive calls stay on the existing router.
+5. **HTMX adapter.** Views read projections only.
+6. **Delete the split brain.** Retire `workflow.py` orchestration after the adapters serve the UI.
 
 ## Prioritized roadmap
 
-1. **Passage and body selection.** Choose extractable body windows, drop
-   heading-only and infobox-only passages, and keep locator provenance.
-2. **Open-search lead prioritization.** Rank search leads by question
-   relevance, source class, and remaining budget before acquisition.
-3. **Source rank and class assignment.** Assign PRIMARY/OFFICIAL/INDEX/LEAD
-   from provenance and policy instead of caller defaults.
-4. **Wiki qualification.** Decide whether a wiki profile is qualified for a
-   world and which inventory pages still answer unresolved questions.
-5. **Retire V2 cleanly.** Install the adapters in the cutover plan, then
-   remove `workflow.py` orchestration once the UI reads kernel/query
-   projections.
-6. **Make completion the product metric.** A run is successful only when the
-   completion decision is `COMPLETE` with retrievable provenance. Live
-   validation stays blocked until provider configuration, acquisition
-   relevance, and passage coverage can satisfy that decision.
-7. **Simplify operator surfaces.** Views should render kernel/query
-   projections only. Settings, logs, and resets stay operational adapters.
-8. **Then, and only then, tiering and theory.** Both consume accepted canon
-   through their own decision models: deterministic classification, and theory
-   that cannot satisfy canon evidence requirements.
-9. **Documentation cutover.** Keep this file and the V2 codemaps until the
-   runtime moves; then retire rebuild/reconstruction docs that describe
-   superseded layouts.
+1. Point the local/hosted adapters at the owner's chosen reranker and NLI checkpoints.
+2. Wiki qualification as a classifier over candidate wiki profiles.
+3. Source rank and class assignment from provenance features.
+4. Retire V2 cleanly after the adapters serve the UI.
+5. Make completion the product metric.
+6. Simplify operator surfaces.
+7. Add tiering and theory only after research completion is reliable.
+8. Documentation cutover.
 
 ## Non-goals for the overhaul
 
 - Multi-user auth, distributed workers, or a JavaScript frontend.
-- Letting a model mark research complete.
+- Letting a generative model mark research complete.
 - Treating wiki snippets, MiniCPM rewrites, or search leads as evidence.
-- Putting SSRF, DNS, provider routing, retries, leases, or IO into decision
-  models.
+- Putting SSRF, DNS, retries, leases, or IO into policy rules or ML scorers.
 - Starting tiering or theory before research completion is reliable.

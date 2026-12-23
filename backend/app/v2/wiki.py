@@ -29,8 +29,10 @@ from app.kernel.decisions.wiki_selection import (
     WikiPageView,
     WikiQuestionView,
     WikiSelectionInputs,
+    match_score,
     select_wiki_pages,
 )
+from app.kernel.ml.types import RerankCandidate
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
 
@@ -214,10 +216,13 @@ def _inventory_metadata(canonical_url: str) -> tuple[str, list[str], list[str]]:
 class WikiResearchFoundation:
     """Owns URL validation, cached sitemap ingestion, and deterministic page queues."""
 
-    def __init__(self, engine, acquisition, *, clock=None) -> None:
+    def __init__(
+        self, engine, acquisition, *, clock=None, decision_models=None
+    ) -> None:
         self.engine = engine
         self.acquisition = acquisition
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.decision_models = decision_models
 
     def profile_for_scope(
         self, world_id: str, scope: dict[str, Any]
@@ -439,12 +444,74 @@ class WikiResearchFoundation:
                 _profile_record(profile), False, len(validated)
             )
 
+    async def rerank_scores_for_questions(
+        self,
+        *,
+        profile_id: str,
+        questions: tuple[dict[str, Any], ...],
+    ) -> dict[tuple[str, str], float]:
+        """Rerank recalled wiki pages against each research question."""
+
+        if self.decision_models is None:
+            return {}
+        with Session(self.engine) as session:
+            pages = session.scalars(
+                select(WikiInventoryPage)
+                .where(
+                    WikiInventoryPage.profile_id == profile_id,
+                    WikiInventoryPage.active.is_(True),
+                )
+                .order_by(WikiInventoryPage.canonical_url)
+            ).all()
+        scores: dict[tuple[str, str], float] = {}
+        for question in questions:
+            view = WikiQuestionView(
+                question_id=str(question["id"]),
+                question=str(question.get("question", "")),
+                queries=tuple(question.get("queries", ())),
+                priority=int(question["priority"]),
+                source_budget=int(question["source_budget"]),
+            )
+            recalled = []
+            for page in pages:
+                page_view = WikiPageView(
+                    page_id=page.id,
+                    canonical_url=page.canonical_url,
+                    title=page.title,
+                    aliases=tuple(page.aliases_json),
+                    section_terms=tuple(page.section_terms_json),
+                )
+                if match_score(page_view, view):
+                    recalled.append(
+                        RerankCandidate(
+                            page.id,
+                            " ".join(
+                                (
+                                    page.title,
+                                    *page.aliases_json,
+                                    *page.section_terms_json,
+                                    page.canonical_url,
+                                )
+                            ),
+                        )
+                    )
+            if not recalled:
+                continue
+            ranked = await self.decision_models.reranker.rerank(
+                " ".join((view.question, *view.queries)),
+                tuple(recalled),
+            )
+            for item in ranked:
+                scores[(item.candidate_id, view.question_id)] = item.score
+        return scores
+
     def select_and_enqueue(
         self,
         *,
         profile_id: str,
         workspace_id: str,
         questions: tuple[dict[str, Any], ...],
+        rerank_scores: dict[tuple[str, str], float] | None = None,
     ) -> tuple[WikiQueueSelection, ...]:
         """Match title, alias, and section terms with stable URL queue ordering."""
 
@@ -507,7 +574,7 @@ class WikiResearchFoundation:
                 priority=assignment.priority,
                 score=assignment.score,
             )
-            for assignment in select_wiki_pages(selection_inputs)
+            for assignment in select_wiki_pages(selection_inputs, rerank_scores)
         )
         output: list[WikiQueueSelection] = []
         with Session(self.engine) as session, session.begin():

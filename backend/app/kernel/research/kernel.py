@@ -26,9 +26,13 @@ from app.kernel.decisions.source_strategy import (
     SourceStrategyInputs,
     decide_source_strategy,
 )
+from app.kernel.ml.ports import SyncDecisionModelPorts
+from app.kernel.ml.stub import stub_sync_decision_models
+from app.kernel.ml.types import RerankCandidate
 from app.kernel.research.ports import (
     AcquiredSource,
     EvidenceFragment,
+    PlannedQuestion,
     ResearchBrief,
     ResearchPorts,
 )
@@ -73,8 +77,15 @@ class ResearchKernel:
 
     Ports perform work that decision models cannot: planning, fetching,
     extraction, synthesis, and audit calls. URL policy and excerpt membership
-    are adapter/validator checks, not decision models.
+    are adapter/validator checks. Deterministic policy rules stay in
+    ``decisions``. Discriminative ML models rerank, classify, and score
+    entailment.
     """
+
+    def __init__(
+        self, decision_models: SyncDecisionModelPorts | None = None
+    ) -> None:
+        self.decision_models = decision_models or stub_sync_decision_models()
 
     def run(self, brief: ResearchBrief, ports: ResearchPorts) -> ResearchResult:
         inventory = ports.inventory(brief)
@@ -97,6 +108,7 @@ class ResearchKernel:
             state.decisions.append(strategy)
 
             discovered = ports.discover(brief, questions) if strategy.allowed else ()
+            discovered = self._rerank_candidates(questions, discovered)
             sources = (
                 ports.acquire(brief, questions, discovered) if discovered else ()
             )
@@ -115,6 +127,10 @@ class ResearchKernel:
                 source = state.sources.get(fragment.source_id)
                 body = None if source is None else source.body
                 if not _excerpt_in_source(fragment.excerpt, body):
+                    continue
+                if not self._fragment_in_scope(brief, fragment):
+                    continue
+                if self._excerpt_contradicts_question(questions, fragment):
                     continue
                 state.fragments[fragment.fragment_id] = fragment
                 state.question_fragments.setdefault(fragment.question_id, []).append(
@@ -195,7 +211,9 @@ class ResearchKernel:
                         )
                     )
                     state.decisions.append(promotion)
-                    if not promotion.allowed:
+                    if not promotion.allowed or self._claim_contradicted(
+                        item, state.fragments
+                    ):
                         rejected_promotions += 1
                         continue
                     key = (proposal.proposal_id, item.name)
@@ -272,9 +290,92 @@ class ResearchKernel:
                 )
             loop_count += 1
 
+    def _rerank_candidates(
+        self,
+        questions: tuple[PlannedQuestion, ...],
+        candidates: tuple,
+    ) -> tuple:
+        if not candidates:
+            return candidates
+        query = " ".join(
+            part
+            for question in questions
+            for part in (question.question, *question.queries)
+        )
+        ranked = self.decision_models.reranker.rerank(
+            query,
+            tuple(
+                RerankCandidate(candidate.source_id, candidate.url)
+                for candidate in candidates
+            ),
+        )
+        order = {item.candidate_id: item.rank for item in ranked}
+        return tuple(
+            sorted(
+                candidates,
+                key=lambda candidate: (
+                    order.get(candidate.source_id, 10_000),
+                    candidate.source_id,
+                ),
+            )
+        )
+
+    def _fragment_in_scope(
+        self, brief: ResearchBrief, fragment: EvidenceFragment
+    ) -> bool:
+        classification = self.decision_models.classifier.classify(
+            fragment.excerpt,
+            ("IN_SCOPE", "OUT_OF_SCOPE", "LEAD_ONLY"),
+            context=_scope_context(brief),
+        )
+        return classification.label == "IN_SCOPE"
+
+    def _excerpt_contradicts_question(
+        self,
+        questions: tuple[PlannedQuestion, ...],
+        fragment: EvidenceFragment,
+    ) -> bool:
+        question = next(
+            (
+                item.question
+                for item in questions
+                if item.question_id == fragment.question_id
+            ),
+            "",
+        )
+        if not question:
+            return False
+        score = self.decision_models.entailment.score(fragment.excerpt, question)
+        return score.label == "CONTRADICTION" and score.contradiction >= 0.55
+
+    def _claim_contradicted(self, item, fragments: dict[str, EvidenceFragment]) -> bool:
+        premise = " ".join(
+            fragments[fragment_id].excerpt
+            for fragment_id in item.supporting_ids
+            if fragment_id in fragments
+        )
+        if not premise:
+            return False
+        score = self.decision_models.entailment.score(premise, str(item.value))
+        return score.label == "CONTRADICTION" and score.contradiction >= 0.55
+
 
 def _excerpt_in_source(excerpt: str, body: str | None) -> bool:
     return body is not None and bool(excerpt.strip()) and excerpt in body
+
+
+def _scope_context(brief: ResearchBrief) -> str:
+    scope = brief.scope
+    return " ".join(
+        (
+            scope.world_id,
+            " ".join(scope.subject_ids),
+            scope.continuity,
+            scope.era_or_timepoint,
+            scope.branch_id,
+            " ".join(scope.conditions),
+        )
+    )
 
 
 def _scope_view(brief: ResearchBrief) -> ResearchScopeView:

@@ -72,6 +72,7 @@ class ResearchWorkflow(ResearchPipelineMixin):
         wiki_foundation: WikiResearchFoundation | None = None,
         clock=None,
         logger=None,
+        decision_models=None,
     ) -> None:
         self.engine = engine
         self.kernel = kernel
@@ -84,9 +85,15 @@ class ResearchWorkflow(ResearchPipelineMixin):
         self.acquisition_policy = acquisition_policy or AcquisitionPolicy()
         self.preprocessor = preprocessor
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.decision_models = decision_models
         self.wiki = wiki_foundation or WikiResearchFoundation(
-            engine, acquisition_service, clock=self.clock
+            engine,
+            acquisition_service,
+            clock=self.clock,
+            decision_models=decision_models,
         )
+        if wiki_foundation is not None and decision_models is not None:
+            self.wiki.decision_models = decision_models
         self.crash_after_effect_for: StepKind | None = None
         self.crash_after_model_call_for: StepKind | None = None
 
@@ -629,6 +636,46 @@ class ResearchWorkflow(ResearchPipelineMixin):
             queries.update(normalized_queries)
         return self._save(lease, plan=output.model_dump(mode="json"))
 
+    async def _rerank_leads(
+        self, leads: list[dict[str, Any]], questions: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        from app.kernel.ml.types import RerankCandidate
+
+        by_question = {str(item["id"]): item for item in questions}
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for lead in leads:
+            grouped.setdefault(str(lead["question_id"]), []).append(lead)
+        reranked: list[dict[str, Any]] = []
+        for question_id, items in grouped.items():
+            question = by_question.get(question_id, {})
+            query = " ".join(
+                (
+                    str(question.get("question", "")),
+                    *[str(value) for value in question.get("queries", ())],
+                )
+            )
+            ranked = await self.decision_models.reranker.rerank(
+                query,
+                tuple(
+                    RerankCandidate(
+                        str(item["id"]),
+                        " ".join(
+                            (
+                                str(item.get("title", "")),
+                                str(item.get("url", "")),
+                            )
+                        ),
+                    )
+                    for item in items
+                ),
+            )
+            order = {item.candidate_id: item.rank for item in ranked}
+            ordered = sorted(
+                items, key=lambda item: (order.get(str(item["id"]), 10_000), item["url"])
+            )
+            reranked.extend(ordered)
+        return reranked
+
     async def _scout(self, lease) -> dict[str, Any]:
         state = self._state(lease)
         questions = state.get("plan", {}).get("questions", [])
@@ -723,10 +770,15 @@ class ResearchWorkflow(ResearchPipelineMixin):
                     "sitemap_url": profile.sitemap_url,
                 },
             )
+            rerank_scores = await self.wiki.rerank_scores_for_questions(
+                profile_id=profile.id,
+                questions=tuple(questions),
+            )
             selections = self.wiki.select_and_enqueue(
                 profile_id=profile.id,
                 workspace_id=workspace_id,
                 questions=tuple(questions),
+                rerank_scores=rerank_scores or None,
             )
             self._log(
                 lease,
@@ -828,6 +880,8 @@ class ResearchWorkflow(ResearchPipelineMixin):
                 }
                 for lead in leads
             ]
+        if self.decision_models is not None and payload:
+            payload = await self._rerank_leads(payload, questions)
         return self._save(
             lease,
             leads=payload,

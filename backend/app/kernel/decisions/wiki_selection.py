@@ -64,6 +64,7 @@ def match_score(page: WikiPageView, question: WikiQuestionView) -> int:
 
 def select_wiki_pages(
     inputs: WikiSelectionInputs,
+    rerank_scores: dict[tuple[str, str], float] | None = None,
 ) -> tuple[WikiAssignment, ...]:
     remaining = {
         question.question_id: question.source_budget for question in inputs.questions
@@ -78,6 +79,10 @@ def select_wiki_pages(
             if page.page_id in inputs.terminal_page_ids:
                 continue
             score = match_score(page, question)
+            if rerank_scores is not None:
+                reranked = rerank_scores.get((page.page_id, question.question_id))
+                if reranked is not None:
+                    score = max(score, round(reranked * 1000))
             if score:
                 matches.append(
                     (

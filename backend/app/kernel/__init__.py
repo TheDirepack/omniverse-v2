@@ -1,9 +1,8 @@
-"""Decision-centric Omniverse kernel.
+"""Omniverse kernel: deterministic policy, ML decision ports, and research loop.
 
-This package is the from-scratch foundation: pure domain decision models, a
-research loop that separates deciding from executing, and ports for later IO
-adapters. The deployed FastAPI runtime remains ``app.v2`` until later migration
-passes.
+Deterministic domain policy rules live in ``decisions``. Discriminative ML
+ports live in ``ml``. The deployed FastAPI runtime remains ``app.v2`` until
+later migration passes.
 """
 
 from app.kernel.decisions import (

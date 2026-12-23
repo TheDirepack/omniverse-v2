@@ -3,8 +3,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision, DecisionBatch
-
 _TERM_PATTERN = re.compile(r"[a-z0-9]{3,}")
 
 
@@ -142,43 +140,3 @@ def select_wiki_pages(
             )
         )
     return tuple(assignments)
-
-
-def decide_wiki_selection(inputs: WikiSelectionInputs) -> DecisionBatch:
-    assignments = select_wiki_pages(inputs)
-    assigned_ids = {item.page_id for item in assignments}
-    decisions = [
-        Decision(
-            model="wiki_selection",
-            outcome="ASSIGN",
-            allowed=True,
-            reasons=item.question_ids,
-            subject_id=item.page_id,
-            destination="ACQUIRE",
-        )
-        for item in assignments
-    ]
-    for page in sorted(inputs.pages, key=lambda item: item.canonical_url):
-        if page.page_id in assigned_ids:
-            continue
-        reason = (
-            "TERMINAL_PAGE"
-            if page.page_id in inputs.terminal_page_ids
-            else "NO_QUESTION_MATCH"
-        )
-        decisions.append(
-            Decision(
-                model="wiki_selection",
-                outcome="SKIP",
-                allowed=False,
-                reasons=(reason,),
-                subject_id=page.page_id,
-                destination="SKIP",
-            )
-        )
-    return DecisionBatch(
-        model="wiki_selection",
-        decisions=tuple(decisions),
-        outcome="ACQUIRE" if assignments else "EMPTY",
-        reasons=("WIKI_SELECTION_COMPLETE",),
-    )

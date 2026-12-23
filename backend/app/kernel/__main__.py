@@ -44,7 +44,6 @@ class _DemoPorts:
                 url="https://example.test/fusion-engine",
                 source_class="PRIMARY",
                 lineage_id="primary-manual",
-                resolved_addresses=("93.184.216.34",),
             ),
         )
 
@@ -58,7 +57,6 @@ class _DemoPorts:
                 source_class=candidate.source_class,
                 lineage_id=candidate.lineage_id,
                 body=bodies[candidate.source_id],
-                resolved_addresses=candidate.resolved_addresses,
             )
             for candidate in candidates
         )

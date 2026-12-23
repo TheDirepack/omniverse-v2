@@ -2,8 +2,8 @@
 
 This document is the source of truth for the from-scratch architectural overhaul.
 The deployed application is still `backend/app/v2/`. The new foundation lives in
-`backend/app/kernel/` and already owns the core research, promotion, routing, and
-run-state decisions.
+`backend/app/kernel/` and owns genuine domain judgment: canon, evidence,
+research completion, gap loops, source strategy, and wiki page selection.
 
 ## Distilled goals
 
@@ -71,35 +71,50 @@ Application commands and queries
 Research kernel  ---- ports ----> acquisition, models, persistence, logs
         |
         v
-Decision models (pure)
+Decision models (pure domain policy)
 ```
+
+### Boundary
+
+Decision models are only for genuine domain judgment and research policy.
+Security guardrails, provider operational plumbing, raw substring checks, and
+mechanical lifecycle plumbing belong in adapters and validators.
+
+| Concern | Home |
+|---|---|
+| Canon promotion, evidence eligibility, source policy, evidence routing, audit aggregation | `backend/app/kernel/decisions/` |
+| Completion, gap-loop continuation, wiki-first source strategy, wiki page selection | `backend/app/kernel/decisions/` |
+| SSRF, DNS, IP classification, URL parsing, credentials in URLs, redirect re-validation | `backend/app/v2/acquisition.py` (`UrlPolicyError`) |
+| Provider cooldowns, credentials, adapter presence, context windows, structured-output failures | `backend/app/v2/routing.py` |
+| Exact-excerpt membership and locator checks | validators in `research_pipeline.py` and the research kernel |
+| Run-status legality | `LEGAL_TRANSITIONS` / `legal_transition` |
+| Retries, leases, cancellation, SQLite writes, HTTP, model calls | adapters and the V2 runtime |
 
 Rules:
 
-1. **Decision models are pure and batched.** Inputs are explicit snapshots of
-   every item under consideration. One pass returns a `DecisionBatch`: a
-   placement for each item, with `subject_id` and `destination`.
-2. **Execution stays behind ports.** Discovery may snapshot URLs and DNS
-   answers. Fetching happens only after the acquisition batch returns `FETCH`.
-   Model calls, parsing, credential resolution, and SQLite writes likewise run
-   only after a batch says where items go. Those steps cannot be decision
-   models.
+1. **Decision models are pure domain policy.** Inputs are explicit snapshots.
+   A model returns a `Decision` with `subject_id`, `destination`, and stable
+   reason codes. Callers iterate those placements. They do not wrap mechanical
+   checks in a `DecisionBatch`.
+2. **Execution stays behind ports and adapters.** Discovery, DNS, fetching,
+   model calls, parsing, credential resolution, and SQLite writes run in IO
+   adapters. Fetching happens only after the acquisition adapter accepts the
+   URL.
 3. **Models propose; policy promotes.** Audit verdicts are inputs to promotion,
    not canon writes.
 4. **Completion is a policy, not a summary.** Unresolved questions, missing
    provenance, missing canon, open conflicts, duplicate promotions, and
-   verify-time rejections keep a run PARTIAL. Empty source lists and unresolved
-   DNS snapshots fail closed.
+   verify-time rejections keep a run PARTIAL.
 5. **One durable store.** SQLite remains authoritative. Blobs stay
    content-addressed. Secrets stay write-only.
-6. **Migrate by slice.** The V2 runtime keeps serving the UI while each slice
-   moves behind kernel decisions.
+6. **Migrate by slice.** The V2 runtime keeps serving the UI while domain
+   slices move behind kernel decisions. Security and transport stay in
+   adapters throughout that migration.
 
 ### Decision models in this pass
 
 | Model | Question it answers | Typical outcomes |
 |---|---|---|
-| `run_transition` | May this run move from status A to B? | `TRANSITION`, `REJECT` |
 | `evidence_eligibility` | Can this fragment support this field in this scope? | `ELIGIBLE`, `INELIGIBLE` |
 | `source_policy` | Are the cited sources eligible and independent enough? | `ACCEPT`, `REJECT` |
 | `promotion` | May this audited field enter canon? | `PROMOTE`, `REJECT` |
@@ -107,43 +122,41 @@ Rules:
 | `completion` | Is the research goal actually met? | `COMPLETE`, `PARTIAL` |
 | `gap_loop` | Continue, record unknowns, or stop? | `CONTINUE`, `RECORD_UNKNOWNS`, `STOP_*` |
 | `source_strategy` | Wiki inventory, wiki discovery, or open search? | `USE_WIKI_INVENTORY`, `DISCOVER_WIKI`, `ALLOW_SEARCH`, `STOP_WIKI_ONLY` |
-| `route_batch` | Which candidates should be tried, and in what order? | `TRY`, `SKIP` |
-| `acquisition_batch` | Which URLs may be fetched? | `FETCH`, `BLOCK` |
-| `wiki_selection` | Which inventory pages answer which questions? | `ACQUIRE`, `SKIP` |
-| `excerpt_grounding` | Does each excerpt appear in its acquired source body? | `KEEP`, `REJECT` |
+| `select_wiki_pages` | Which inventory pages answer which questions? | page assignments with question IDs, priority, and score |
 | `evidence_routing` | Where does each fragment go? | `SUPPORT`, `QUALIFY`, `CONTRADICT`, `LEAD`, `REJECT` |
-| `audit_batch` | Which proposals may proceed to promotion? | `PROMOTE`, `HOLD` |
-| `promotion_batch` | Which fields enter canon? | `CANON`, `REJECT` |
-| `question_batch` | Which planned questions are resolved? | `RESOLVED`, `GAP` |
-| `gap_batch` | Which gaps retry, and which become unknowns? | `RETRY`, `UNKNOWN` |
 
-Batch models are the runtime API. Single-item helpers remain only where a
-batch pass still needs a per-item policy. Wiki selection and provider routing
-execute the destinations from one batch pass.
+`resolve_question_ids` is a plain helper that maps accepted evidence back to
+planned questions. `legal_transition` is a boolean table lookup. Neither is a
+decision model.
 
 ### What decision models cannot do
 
-Decision models select and place. They do not:
+Decision models select and place domain items. They do not:
 
-- fetch URLs, resolve DNS, or drive a browser;
+- fetch URLs, resolve DNS, parse URLs, or classify IP addresses;
+- filter provider candidates, cooldowns, credentials, or context windows;
+- check that an excerpt is a substring of a source body;
+- retry, lease, cancel, or advance run lifecycle state;
 - call language models for planning, extraction, synthesis, or audit;
 - parse HTML, PDFs, or images;
 - resolve credentials or write SQLite/blob state;
 - render HTMX or own worker leases.
 
-Those remain ports and adapters. After they return a snapshot, the next
-decision pass places every item at once.
+Those remain ports, adapters, and validators. After they return a snapshot, the
+next domain decision places evidence, sources, proposals, and questions.
 
 ### Package layout
 
 ```text
 backend/app/kernel/
-  decisions/          # pure policies
+  decisions/          # pure domain policies
   research/           # in-memory research loop and ports
   __main__.py         # deterministic demonstration
 backend/app/v2/
   workflow.py         # run lifecycle, scout, acquire
   research_pipeline.py  # extract, synthesize, audit, integrate, complete
+  acquisition.py      # URL policy, DNS, fetch, redirects
+  routing.py          # provider candidate filtering and fallback
   prompts.py / workflow_support.py
 ```
 
@@ -155,21 +168,25 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.kernel
 
 ## What this pass implements
 
-- A from-scratch kernel with typed decision models and a research loop.
-- V2 run transitions, evidence eligibility, source policy, completion, gap-loop
-  continuation, wiki selection, acquisition URL placement, audit aggregation,
-  field promotion, and route-candidate selection now call those batch models.
-- Fail-closed source, DNS, credential, grounding, and completion checks, plus
-  inventory and passage-quality fixes for the 2026-09-07 live relevance gap.
-- Focused unit tests for every decision model and the research kernel.
+- A from-scratch kernel with typed domain decision models and a research loop.
+- V2 evidence eligibility, source policy, completion, gap-loop continuation,
+  wiki selection, audit aggregation, and field promotion call those models.
+- Acquisition URL policy, including IPv6 brackets, multicast, loopback, and
+  redirect re-validation, lives in `v2/acquisition.py`.
+- Provider candidate filtering lives in `v2/routing.py`.
+- Exact-excerpt grounding is a validator next to the locator check.
+- Canon policy `source_ranks` feed `SourcePolicy` so rank names such as INDEX
+  participate in source eligibility; LEAD remains ineligible.
+- Focused unit tests for the domain models, the research kernel, and the
+  acquisition adapter.
 - This architecture record and a follow-up roadmap.
 - Removal of tracked `.superpowers/` local state.
 
-The deployed HTTP/HTMX application still serves the same surfaces. Kernel
-decisions now fail closed on DNS, credentials, multicast, excerpt grounding,
-empty source policy, and missing canon. V2 synthesis uses the same grounding
-and evidence-routing contracts, gap loops keep durable canon and accumulated
-fragments, and IPv6 literals stay bracketed through canonicalization.
+The deployed HTTP/HTMX application still serves the same surfaces. The
+acquisition adapter fails closed on DNS, credentials, multicast, and private
+addresses. V2 synthesis uses the same grounding validator and evidence-routing
+contract, gap loops keep durable canon and accumulated fragments, and IPv6
+literals stay bracketed through canonicalization.
 
 ## Live COMPLETE blockers
 
@@ -178,7 +195,8 @@ kernel and acquisition-quality defects that can be fixed offline:
 
 - Wiki inventory no longer keeps only the alphabetical prefix of a sitemap.
 - Passage selection prefers body text over titles and headings.
-- Excerpt grounding, fail-closed DNS, and source-policy checks now sit in the
+- Excerpt grounding sits next to locator validation; fail-closed DNS and URL
+  policy sit in the acquisition adapter; source-policy checks stay in the
   kernel.
 
 Live COMPLETE remains blocked until an authorized run proves all of the
@@ -201,15 +219,16 @@ The kernel becomes the runtime only after V2 IO is behind ports:
 
 1. **SQLite adapter.** Implement `ResearchPorts` plus run/lease storage on the
    existing Alembic database. Decision models still receive snapshots; the
-   adapter writes effects after each batch.
-2. **Acquisition adapter.** `discover` resolves DNS and returns
-   `SourceCandidate` snapshots. `acquire` fetches only `FETCH` destinations
-   through the current URL policy, blob store, and browser/PDF fallbacks.
-3. **Provider adapter.** Routing loads candidate/credential snapshots, asks
-   `route_batch`, then calls provider adapters for `TRY` destinations.
+   adapter writes effects after each domain pass.
+2. **Acquisition adapter.** Keep URL canonicalization, DNS, SSRF blocking, and
+   redirect re-validation in the adapter. `discover` returns `SourceCandidate`
+   snapshots. `acquire` fetches only URLs the adapter has already accepted.
+3. **Provider adapter.** Routing loads candidate and credential snapshots,
+   skips ineligible candidates with the existing log codes, then calls
+   provider adapters for the remaining candidates.
 4. **Model-role adapter.** Plan, extract, synthesize, and audit remain LLM
-   ports. Grounding, evidence routing, promotion, and completion stay kernel
-   decisions.
+   ports. Excerpt membership stays a validator. Evidence routing, promotion,
+   and completion stay kernel decisions.
 5. **HTMX adapter.** Views read query projections of runs, evidence, canon,
    gaps, and logs. They do not decide promotion or completion.
 6. **Delete the split brain.** After those adapters serve the UI, retire
@@ -218,27 +237,27 @@ The kernel becomes the runtime only after V2 IO is behind ports:
 
 ## Prioritized roadmap
 
-1. **Finish remaining V2 gates as kernel decisions.** Retry/lease eligibility
-   and cancellation at safe boundaries still need the same treatment. DNS
-   resolution stays an IO port; the acquisition batch places URLs after that
-   snapshot exists.
-2. **Split the research workflow by step.** Each of inventory, plan, scout,
-   acquire, extract, synthesize, audit, integrate, summarize, and complete
-   becomes a small executor that loads inputs, asks a decision model, then
-   writes effects.
-3. **Install the adapters in the cutover plan above.** Persistence, providers,
-   acquisition, and HTMX projections become adapters around the kernel.
-   `workflow.py` and `views.py` stop being orchestration dumps.
-4. **Make completion the product metric.** A run is successful only when the
+1. **Passage and body selection.** Choose extractable body windows, drop
+   heading-only and infobox-only passages, and keep locator provenance.
+2. **Open-search lead prioritization.** Rank search leads by question
+   relevance, source class, and remaining budget before acquisition.
+3. **Source rank and class assignment.** Assign PRIMARY/OFFICIAL/INDEX/LEAD
+   from provenance and policy instead of caller defaults.
+4. **Wiki qualification.** Decide whether a wiki profile is qualified for a
+   world and which inventory pages still answer unresolved questions.
+5. **Retire V2 cleanly.** Install the adapters in the cutover plan, then
+   remove `workflow.py` orchestration once the UI reads kernel/query
+   projections.
+6. **Make completion the product metric.** A run is successful only when the
    completion decision is `COMPLETE` with retrievable provenance. Live
    validation stays blocked until provider configuration, acquisition
    relevance, and passage coverage can satisfy that decision.
-5. **Simplify operator surfaces.** Views should render kernel/query
+7. **Simplify operator surfaces.** Views should render kernel/query
    projections only. Settings, logs, and resets stay operational adapters.
-6. **Then, and only then, tiering and theory.** Both consume accepted canon
+8. **Then, and only then, tiering and theory.** Both consume accepted canon
    through their own decision models: deterministic classification, and theory
    that cannot satisfy canon evidence requirements.
-7. **Documentation cutover.** Keep this file and the V2 codemaps until the
+9. **Documentation cutover.** Keep this file and the V2 codemaps until the
    runtime moves; then retire rebuild/reconstruction docs that describe
    superseded layouts.
 
@@ -247,4 +266,6 @@ The kernel becomes the runtime only after V2 IO is behind ports:
 - Multi-user auth, distributed workers, or a JavaScript frontend.
 - Letting a model mark research complete.
 - Treating wiki snippets, MiniCPM rewrites, or search leads as evidence.
+- Putting SSRF, DNS, provider routing, retries, leases, or IO into decision
+  models.
 - Starting tiering or theory before research completion is reliable.

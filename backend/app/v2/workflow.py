@@ -11,10 +11,6 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.kernel.decisions.acquisition import (
-    AcquisitionCandidate,
-    decide_acquisition_batch,
-)
 from app.kernel.decisions.source_strategy import (
     SourceStrategyInputs,
     decide_source_strategy,
@@ -751,7 +747,7 @@ class ResearchWorkflow(ResearchPipelineMixin):
                 external_recovery_allowed=False,
             )
         )
-        defer_external = "DEFER_EXTERNAL_WORK" in strategy.reasons
+        defer_external = strategy.outcome == "USE_WIKI_INVENTORY"
         if defer_external:
             self._log(
                 lease,
@@ -844,7 +840,7 @@ class ResearchWorkflow(ResearchPipelineMixin):
 
     async def _snapshot_acquisition_url(
         self, url: str
-    ) -> tuple[AcquisitionCandidate | None, str | None]:
+    ) -> tuple[object | None, str | None]:
         snapshot = getattr(self.acquisition, "policy_snapshot", None)
         if snapshot is None:
             return None, "UrlPolicyError"
@@ -852,26 +848,27 @@ class ResearchWorkflow(ResearchPipelineMixin):
             candidate = await snapshot(url, self.acquisition_policy)
         except Exception as error:
             return None, type(error).__name__
-        if not candidate.resolved_addresses:
+        if not getattr(candidate, "resolved_addresses", ()):
             return None, "UrlPolicyError"
         return candidate, None
 
     async def _acquisition_placements(
         self, urls: tuple[str, ...]
     ) -> tuple[set[str], dict[str, str]]:
-        snapshots: list[AcquisitionCandidate] = []
+        fetch_ids: set[str] = set()
         failures: dict[str, str] = {}
+        validate = getattr(self.acquisition, "validate_url", None)
         for url in urls:
-            candidate, failure = await self._snapshot_acquisition_url(url)
-            if failure is not None:
-                failures[url] = failure
+            if validate is None:
+                failures[url] = "UrlPolicyError"
                 continue
-            assert candidate is not None
-            snapshots.append(candidate)
-        batch = decide_acquisition_batch(tuple(snapshots))
-        for blocked_id in batch.ids_for("BLOCK"):
-            failures[blocked_id] = "UrlPolicyError"
-        return set(batch.ids_for("FETCH")), failures
+            try:
+                await validate(url, self.acquisition_policy)
+            except Exception as error:
+                failures[url] = type(error).__name__
+                continue
+            fetch_ids.add(url)
+        return fetch_ids, failures
 
     async def _acquire(self, lease) -> dict[str, Any]:
         acquired = []

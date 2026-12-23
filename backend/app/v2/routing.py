@@ -11,12 +11,6 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.kernel.decisions.routing import (
-    RouteBatchInputs,
-    RouteCandidateInputs,
-    decide_route_batch,
-)
-from app.kernel.decisions.routing import effective_input_window as kernel_input_window
 from app.v2.credentials import CredentialService
 from app.v2.logging import redact
 from app.v2.models import (
@@ -64,7 +58,60 @@ class ResponseValidator(Protocol):
 def effective_input_window(
     provider_kind: str, context_window: int, output_tokens: int
 ) -> int:
-    return kernel_input_window(provider_kind, context_window, output_tokens)
+    if provider_kind in {"GEMINI", "OPENAI", "OPENAI_COMPATIBLE", "OPENROUTER"}:
+        return max(0, context_window - output_tokens)
+    return context_window
+
+
+def _cooldown_active(cooldown_until: datetime | None, now: datetime) -> bool:
+    if cooldown_until is None:
+        return False
+    current = now
+    until = cooldown_until
+    if until.tzinfo is None and current.tzinfo is not None:
+        until = until.replace(tzinfo=current.tzinfo)
+    if current.tzinfo is None and until.tzinfo is not None:
+        current = current.replace(tzinfo=until.tzinfo)
+    return until > current
+
+
+def route_skip_reason(
+    *,
+    supports_tools: bool,
+    supports_structured: bool,
+    supports_text: bool,
+    context_window: int | None,
+    provider_kind: str,
+    output_tokens: int,
+    require_tools: bool,
+    require_structured: bool,
+    require_text: bool,
+    input_tokens: int,
+    cooldown_until: datetime | None,
+    now: datetime,
+    adapter_available: bool,
+    structured_output_invalid: bool,
+    credential_count: int,
+) -> str | None:
+    if structured_output_invalid:
+        return "STRUCTURED_OUTPUT_INVALID"
+    if require_tools and not supports_tools:
+        return "TOOLS_UNSUPPORTED"
+    if require_structured and not supports_structured:
+        return "STRUCTURED_UNSUPPORTED"
+    if require_text and not supports_text:
+        return "TEXT_UNSUPPORTED"
+    if context_window is None or effective_input_window(
+        provider_kind, context_window, output_tokens
+    ) < input_tokens:
+        return "CONTEXT_WINDOW"
+    if _cooldown_active(cooldown_until, now):
+        return "CANDIDATE_COOLDOWN"
+    if not adapter_available:
+        return "ADAPTER_UNAVAILABLE"
+    if credential_count <= 0:
+        return "NO_ELIGIBLE_CREDENTIAL"
+    return None
 
 
 class ProviderRouter:
@@ -336,8 +383,6 @@ class ProviderRouter:
             },
             **correlation,
         )
-        route_inputs = []
-        snapshot_by_id = {}
         for snapshot in snapshots:
             (
                 candidate_id,
@@ -359,57 +404,35 @@ class ProviderRouter:
                 or output_limit
                 or 0
             )
-            subject_id = f"{candidate_id}:{provider_model_id}"
-            snapshot_by_id[subject_id] = snapshot
-            route_inputs.append(
-                RouteCandidateInputs(
-                    supports_tools=bool(supports_tools),
-                    supports_structured=bool(supports_structured),
-                    supports_text=bool(supports_text),
-                    context_window=context_window,
-                    provider_kind=provider_kind,
-                    output_tokens=int(output),
-                    require_tools=requirements.tools,
-                    require_structured=requirements.structured,
-                    require_text=requirements.text,
-                    input_tokens=requirements.input_tokens,
-                    cooldown_until=candidate_cooldown,
-                    now=now,
-                    adapter_available=self.adapters.get(provider_id) is not None,
-                    structured_output_invalid=(
-                        candidate_id,
-                        provider_model_id,
-                    )
-                    in unavailable_candidate_executions,
-                    credential_count=len(credential_refs),
-                    subject_id=subject_id,
+            skip_reason = route_skip_reason(
+                supports_tools=bool(supports_tools),
+                supports_structured=bool(supports_structured),
+                supports_text=bool(supports_text),
+                context_window=context_window,
+                provider_kind=provider_kind,
+                output_tokens=int(output),
+                require_tools=requirements.tools,
+                require_structured=requirements.structured,
+                require_text=requirements.text,
+                input_tokens=requirements.input_tokens,
+                cooldown_until=candidate_cooldown,
+                now=now,
+                adapter_available=self.adapters.get(provider_id) is not None,
+                structured_output_invalid=(
+                    candidate_id,
+                    provider_model_id,
                 )
+                in unavailable_candidate_executions,
+                credential_count=len(credential_refs),
             )
-        route_batch = decide_route_batch(RouteBatchInputs(tuple(route_inputs)))
-        for decision in route_batch.decisions:
-            snapshot = snapshot_by_id[decision.subject_id]
-            (
-                candidate_id,
-                provider_model_id,
-                model_name,
-                _context_window,
-                _output_limit,
-                _supports_tools,
-                _supports_structured,
-                _supports_text,
-                provider_id,
-                provider_kind,
-                _candidate_cooldown,
-                credential_refs,
-            ) = snapshot
-            if decision.destination == "SKIP":
+            if skip_reason is not None:
                 skip_data = {
                     "candidate_id": candidate_id,
                     "provider_id": provider_id,
                     "model_id": model_name,
-                    "reason": decision.reasons[0],
+                    "reason": skip_reason,
                 }
-                if decision.reasons[0] == "STRUCTURED_OUTPUT_INVALID":
+                if skip_reason == "STRUCTURED_OUTPUT_INVALID":
                     skip_data["provider_model_id"] = provider_model_id
                 self._log(
                     "route.candidate.skipped",

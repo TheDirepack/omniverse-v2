@@ -122,8 +122,7 @@ class FakeAcquisition:
         import ipaddress
         from urllib.parse import urlsplit
 
-        from app.kernel.decisions.acquisition import AcquisitionCandidate
-        from app.v2.acquisition import canonicalize_url
+        from app.v2.acquisition import AcquisitionCandidate, canonicalize_url
 
         canonical = canonicalize_url(url)
         host = urlsplit(canonical).hostname or ""
@@ -139,7 +138,14 @@ class FakeAcquisition:
         )
 
     async def validate_url(self, url, policy):
+        from app.v2.acquisition import enforce_url_policy
+
         candidate = await self.policy_snapshot(url, policy)
+        enforce_url_policy(
+            candidate.url,
+            candidate.resolved_addresses,
+            allow_private=policy.allow_private,
+        )
         return candidate.url
 
     async def fetch_http(self, url, policy):

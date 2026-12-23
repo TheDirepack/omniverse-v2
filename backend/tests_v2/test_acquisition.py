@@ -18,6 +18,7 @@ from app.v2.acquisition import (
     NonSuccessResponseError,
     UrlPolicyError,
     canonicalize_url,
+    enforce_url_policy,
 )
 from app.v2.blobs import BlobIntegrityError, BlobStore
 from app.v2.db import bootstrap_schema, create_sqlite_engine
@@ -104,6 +105,31 @@ async def test_policy_snapshot_resolves_canonical_ipv6_literals() -> None:
     assert public.url == "https://[2001:4860:4860::8888]/"
     assert public.resolved_addresses == ("2001:4860:4860::8888",)
     assert public_port.url == "https://[2001:4860:4860::8888]:8443/dns"
+    with pytest.raises(UrlPolicyError):
+        await service.validate_url("http://[::1]/", AcquisitionPolicy())
+    assert (
+        await service.validate_url(
+            "https://[2001:4860:4860::8888]/", AcquisitionPolicy()
+        )
+        == "https://[2001:4860:4860::8888]/"
+    )
+
+
+def test_url_policy_allows_public_addresses_and_blocks_ssrf_targets() -> None:
+    enforce_url_policy("https://example.test/page", ("1.1.1.1",))
+    enforce_url_policy("https://dns.google/resolve", ("8.8.8.8",))
+    for url, addresses in (
+        ("http://224.0.0.1/group", ("224.0.0.1",)),
+        ("http://[ff02::1]/group", ("ff02::1",)),
+        ("http://localhost./", ("127.0.0.1",)),
+        ("http://127.0.0.1/secret", ("127.0.0.1",)),
+        ("http://169.254.169.254/latest", ("169.254.169.254",)),
+        ("https://user:pass@example.test/x", ("93.184.216.34",)),
+        ("file:///etc/passwd", ("93.184.216.34",)),
+        ("https://example.test/page", ()),
+    ):
+        with pytest.raises(UrlPolicyError):
+            enforce_url_policy(url, addresses)
 
 
 @pytest.mark.asyncio

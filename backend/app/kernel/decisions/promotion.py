@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision, DecisionBatch
+from app.kernel.decisions.base import Decision
 from app.kernel.decisions.evidence import (
     EvidenceEligibilityInputs,
     decide_evidence_eligibility,
@@ -25,6 +25,7 @@ class SourceRef:
 class SourcePolicy:
     eligible_classes: frozenset[str] = DEFAULT_ELIGIBLE_SOURCE_CLASSES
     high_impact_min_independent: int = DEFAULT_HIGH_IMPACT_MIN_INDEPENDENT
+    source_ranks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +54,10 @@ def decide_source_policy(
         reasons.append("NO_SUPPORTING_SOURCES")
     if any(not source.source_id.strip() for source in sources):
         reasons.append("UNRESOLVED_SOURCE")
+    ranked = {rank.upper() for rank in active.source_ranks if rank.upper() != "LEAD"}
+    eligible = active.eligible_classes | ranked
     ineligible = any(
-        source.source_class.upper() not in active.eligible_classes for source in sources
+        source.source_class.upper() not in eligible for source in sources
     )
     if ineligible:
         reasons.append("INELIGIBLE_SOURCE_CLASS")
@@ -73,29 +76,6 @@ def decide_source_policy(
         outcome="ACCEPT",
         allowed=True,
         reasons=("SOURCE_POLICY_SATISFIED",),
-    )
-
-
-def decide_promotion_batch(fields: tuple[PromotionInputs, ...]) -> DecisionBatch:
-    decisions = []
-    for item in fields:
-        decision = decide_promotion(item)
-        decisions.append(
-            Decision(
-                model="promotion_batch",
-                outcome=decision.outcome,
-                allowed=decision.allowed,
-                reasons=decision.reasons,
-                subject_id=item.subject_id or item.field_name,
-                destination="CANON" if decision.allowed else "REJECT",
-            )
-        )
-    promoted = tuple(item for item in decisions if item.destination == "CANON")
-    return DecisionBatch(
-        model="promotion_batch",
-        decisions=tuple(decisions),
-        outcome="CANON" if promoted else "REJECT",
-        reasons=("PROMOTION_SELECTION_COMPLETE",),
     )
 
 

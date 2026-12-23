@@ -10,11 +10,10 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.kernel.decisions.audit import ProposalAuditView, decide_audit_batch
+from app.kernel.decisions.audit import AuditAggregationInputs, decide_audit_aggregation
 from app.kernel.decisions.completion import (
     CompletionInputs,
     decide_completion,
-    decide_question_batch,
     resolve_question_ids,
 )
 from app.kernel.decisions.evidence import (
@@ -24,17 +23,12 @@ from app.kernel.decisions.evidence import (
     ResearchScopeView,
     decide_evidence_routing,
 )
-from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_batch
-from app.kernel.decisions.grounding import (
-    ExcerptGroundingInputs,
-    GroundingFragment,
-    decide_excerpt_grounding,
-)
+from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_loop
 from app.kernel.decisions.promotion import (
     PromotionInputs,
     SourcePolicy,
     SourceRef,
-    decide_promotion_batch,
+    decide_promotion,
 )
 from app.v2.bootstrap import BUILTIN_POLICIES
 from app.v2.context import EvidenceItem
@@ -204,22 +198,12 @@ class ResearchPipelineMixin:
                         or source.get("extract")
                         or ""
                     )
-                    grounding = decide_excerpt_grounding(
-                        ExcerptGroundingInputs(
-                            fragments=(
-                                GroundingFragment(
-                                    fragment_id=fragment.fragment_id,
-                                    source_id=str(source.get("source_id") or ""),
-                                    excerpt=fragment.exact_excerpt,
-                                ),
-                            ),
-                            source_bodies={
-                                str(source.get("source_id") or ""): source_body
-                            },
-                        )
-                    )
-                    if grounding.ids_for("REJECT"):
-                        rejection_reason = grounding.decisions[0].reasons[0]
+                    if not source_body:
+                        rejection_reason = "SOURCE_BODY_MISSING"
+                    elif not fragment.exact_excerpt.strip():
+                        rejection_reason = "EMPTY_EXCERPT"
+                    elif fragment.exact_excerpt not in source_body:
+                        rejection_reason = "EXCERPT_NOT_IN_SOURCE"
                 expected_continuity = str(
                     self._scope(lease).get("continuity", "unspecified")
                 )
@@ -397,7 +381,7 @@ class ResearchPipelineMixin:
             if fragment_id
             in {
                 decision.subject_id
-                for decision in routing.decisions
+                for decision in routing
                 if decision.destination in {"SUPPORT", "QUALIFY", "CONTRADICT"}
             }
         ]
@@ -586,6 +570,9 @@ class ResearchPipelineMixin:
             )
             evidence_records = _evidence_records(evidence)
             source_policy_def = canon_policy["promotion_sources"]
+            source_ranks = tuple(
+                str(item).upper() for item in canon_policy.get("source_ranks", ())
+            )
             promotion_policy = SourcePolicy(
                 eligible_classes=frozenset(
                     str(item).upper()
@@ -594,11 +581,13 @@ class ResearchPipelineMixin:
                 high_impact_min_independent=int(
                     source_policy_def["high_impact_min_independent"]
                 ),
+                source_ranks=source_ranks,
             )
-            audit_batch = decide_audit_batch(
-                tuple(
-                    ProposalAuditView(
-                        proposal_id=proposal.proposal_id,
+            audit_promote_ids = {
+                proposal.proposal_id
+                for proposal in proposals
+                if decide_audit_aggregation(
+                    AuditAggregationInputs(
                         field_verdicts=tuple(
                             (
                                 decisions.get(
@@ -613,9 +602,8 @@ class ResearchPipelineMixin:
                         ),
                         required_field_count=len(proposal.fields),
                     )
-                    for proposal in proposals
-                )
-            )
+                ).allowed
+            }
             promotion_inputs = []
             for proposal in proposals:
                 in_scope = _proposal_in_target_scope(proposal, target_scope)
@@ -671,9 +659,10 @@ class ResearchPipelineMixin:
                             subject_id=f"{proposal.proposal_id}:{name}",
                         )
                     )
-            promotion_batch = decide_promotion_batch(tuple(promotion_inputs))
-            promotion_by_id = promotion_batch.by_subject()
-            audit_promote_ids = set(audit_batch.ids_for("PROMOTE"))
+            promotion_by_id = {
+                item.subject_id or item.field_name: decide_promotion(item)
+                for item in promotion_inputs
+            }
             for proposal in proposals:
                 proposal_record_id = _scoped_model_id(
                     "proposal", workspace.id, proposal.proposal_id
@@ -1271,11 +1260,6 @@ class ResearchPipelineMixin:
             state.get("question_fragment_ids", {}),
             accepted_fragment_ids,
         )
-        question_batch = decide_question_batch(
-            frozenset(planned_question_ids),
-            frozenset(resolved_question_ids),
-        )
-        resolved_question_ids = set(question_batch.ids_for("RESOLVED"))
         promotion_counts = {
             proposal_id: promotion_rows.count(proposal_id)
             for proposal_id in set(promotion_rows)
@@ -1306,7 +1290,7 @@ class ResearchPipelineMixin:
         )
         loop_count = int(state.get("loop_count", 0))
         unresolved_question_ids = planned_question_ids - resolved_question_ids
-        gap_batch = decide_gap_batch(
+        gap = decide_gap_loop(
             GapLoopInputs(
                 outcome=outcome.value,
                 unresolved_question_ids=frozenset(unresolved_question_ids),
@@ -1316,7 +1300,7 @@ class ResearchPipelineMixin:
                 new_evidence_this_loop=bool(state.get("new_evidence_this_loop", True)),
             )
         )
-        if gap_batch.outcome == "CONTINUE":
+        if gap.outcome == "CONTINUE":
             next_loop = loop_count + 1
             for kind in list(StepKind)[1:]:
                 self.kernel.append_step(

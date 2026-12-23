@@ -23,11 +23,6 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.kernel.decisions.acquisition import (
-    AcquisitionCandidate,
-    AcquisitionUrlInputs,
-    decide_acquisition_url,
-)
 from app.v2.blobs import BlobStore
 from app.v2.config import cache_ttl_seconds
 from app.v2.logging import redact
@@ -38,6 +33,14 @@ from app.v2.preprocessing import PreprocessingStatus, preprocess_document
 
 class UrlPolicyError(ValueError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class AcquisitionCandidate:
+    subject_id: str
+    url: str
+    resolved_addresses: tuple[str, ...] = ()
+    allow_private: bool = False
 
 
 class NonSuccessResponseError(UrlPolicyError):
@@ -466,29 +469,64 @@ async def _resolve_candidate(
     )
 
 
-def _raise_for_acquisition_decision(decision) -> None:
-    if decision.allowed:
-        return
-    reason = decision.reasons[0] if decision.reasons else decision.outcome
-    if reason == "UNPARSEABLE_ADDRESS":
-        raise UrlPolicyError("resolver returned an invalid address")
-    if reason in {"NON_PUBLIC_ADDRESS", "LOOPBACK_HOST"}:
+def _blocked_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        address.is_multicast
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_unspecified
+        or not address.is_global
+    )
+
+
+def enforce_url_policy(
+    url: str,
+    resolved_addresses: tuple[str, ...],
+    *,
+    allow_private: bool = False,
+) -> None:
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"}:
+        raise UrlPolicyError(
+            "URL must be an absolute http/https URL without credentials"
+        )
+    if parts.username or parts.password:
+        raise UrlPolicyError(
+            "URL must be an absolute http/https URL without credentials"
+        )
+    host = (parts.hostname or "").rstrip(".")
+    if not host:
+        raise UrlPolicyError(
+            "URL must be an absolute http/https URL without credentials"
+        )
+    if host.lower() in {"localhost", "localhost.localdomain"} and not allow_private:
         raise UrlPolicyError("URL resolves to a non-public address")
-    if reason == "DNS_UNRESOLVED":
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+    if host_ip is not None and not allow_private and _blocked_address(host_ip):
+        raise UrlPolicyError("URL resolves to a non-public address")
+    if not resolved_addresses:
         raise UrlPolicyError("host did not resolve")
-    raise UrlPolicyError("URL must be an absolute http/https URL without credentials")
+    for address in resolved_addresses:
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError as error:
+            raise UrlPolicyError("resolver returned an invalid address") from error
+        if not allow_private and _blocked_address(parsed):
+            raise UrlPolicyError("URL resolves to a non-public address")
 
 
 async def _validate_url(url: str, resolver: Resolver, policy: AcquisitionPolicy) -> str:
     candidate = await _resolve_candidate(url, resolver, policy)
-    decision = decide_acquisition_url(
-        AcquisitionUrlInputs(
-            url=candidate.url,
-            resolved_addresses=candidate.resolved_addresses,
-            allow_private=candidate.allow_private,
-        )
+    enforce_url_policy(
+        candidate.url,
+        candidate.resolved_addresses,
+        allow_private=candidate.allow_private,
     )
-    _raise_for_acquisition_decision(decision)
     return candidate.url
 
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision, DecisionBatch
+from app.kernel.decisions.base import Decision
 
 QUALIFYING_FIELDS = frozenset({"qualifier", "limitation", "limits", "conditions"})
 SUPPORT_ROLES = frozenset({"SUPPORTS", "QUALIFIES"})
@@ -46,7 +46,7 @@ class EvidenceRoutingInputs:
     evidence: tuple[EvidenceRecord, ...]
 
 
-def decide_evidence_routing(inputs: EvidenceRoutingInputs) -> DecisionBatch:
+def decide_evidence_routing(inputs: EvidenceRoutingInputs) -> tuple[Decision, ...]:
     decisions = []
     for item in inputs.evidence:
         reasons: list[str] = []
@@ -96,12 +96,7 @@ def decide_evidence_routing(inputs: EvidenceRoutingInputs) -> DecisionBatch:
                 destination=destination,
             )
         )
-    return DecisionBatch(
-        model="evidence_routing",
-        decisions=tuple(decisions),
-        outcome="ROUTED",
-        reasons=("EVIDENCE_ROUTING_COMPLETE",),
-    )
+    return tuple(decisions)
 
 
 def decide_evidence_eligibility(inputs: EvidenceEligibilityInputs) -> Decision:

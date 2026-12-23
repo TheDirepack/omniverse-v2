@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from app.kernel.decisions.base import Decision, DecisionBatch
+from app.kernel.decisions.base import Decision
 
 VERDICT_RANK = {
     "REJECT": 5,
@@ -17,41 +17,6 @@ VERDICT_RANK = {
 class AuditAggregationInputs:
     field_verdicts: tuple[str, ...]
     required_field_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class ProposalAuditView:
-    proposal_id: str
-    field_verdicts: tuple[str, ...]
-    required_field_count: int
-
-
-def decide_audit_batch(proposals: tuple[ProposalAuditView, ...]) -> DecisionBatch:
-    decisions = []
-    for proposal in proposals:
-        decision = decide_audit_aggregation(
-            AuditAggregationInputs(
-                field_verdicts=proposal.field_verdicts,
-                required_field_count=proposal.required_field_count,
-            )
-        )
-        decisions.append(
-            Decision(
-                model="audit_batch",
-                outcome=decision.outcome,
-                allowed=decision.allowed,
-                reasons=decision.reasons,
-                subject_id=proposal.proposal_id,
-                destination="PROMOTE" if decision.allowed else "HOLD",
-            )
-        )
-    accepted = tuple(item for item in decisions if item.destination == "PROMOTE")
-    return DecisionBatch(
-        model="audit_batch",
-        decisions=tuple(decisions),
-        outcome="PROMOTE" if accepted else "HOLD",
-        reasons=("AUDIT_SELECTION_COMPLETE",),
-    )
 
 
 def decide_audit_aggregation(inputs: AuditAggregationInputs) -> Decision:

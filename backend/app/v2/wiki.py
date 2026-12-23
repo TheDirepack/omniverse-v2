@@ -29,8 +29,7 @@ from app.kernel.decisions.wiki_selection import (
     WikiPageView,
     WikiQuestionView,
     WikiSelectionInputs,
-    decide_wiki_selection,
-    match_score,
+    select_wiki_pages,
 )
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
@@ -498,33 +497,18 @@ class WikiResearchFoundation:
             ),
             terminal_page_ids=terminal_page_ids,
         )
-        selection_batch = decide_wiki_selection(selection_inputs)
-        questions_by_id = {
-            question.question_id: question for question in selection_inputs.questions
-        }
-        pages_view = {page.page_id: page for page in selection_inputs.pages}
-        assignments = []
-        for decision in selection_batch.for_destination("ACQUIRE"):
-            page = pages_view[decision.subject_id]
-            question_ids = decision.reasons
-            assignments.append(
-                WikiQueueSelection(
-                    queue_id="",
-                    inventory_page_id=page.page_id,
-                    canonical_url=page.canonical_url,
-                    title=page.title,
-                    question_ids=question_ids,
-                    priority=min(
-                        questions_by_id[question_id].priority
-                        for question_id in question_ids
-                    ),
-                    score=max(
-                        match_score(page, questions_by_id[question_id])
-                        for question_id in question_ids
-                    ),
-                )
+        assignments = tuple(
+            WikiQueueSelection(
+                queue_id="",
+                inventory_page_id=assignment.page_id,
+                canonical_url=assignment.canonical_url,
+                title=pages_by_id[assignment.page_id].title,
+                question_ids=assignment.question_ids,
+                priority=assignment.priority,
+                score=assignment.score,
             )
-        assignments = tuple(assignments)
+            for assignment in select_wiki_pages(selection_inputs)
+        )
         output: list[WikiQueueSelection] = []
         with Session(self.engine) as session, session.begin():
             for assignment in assignments:
@@ -599,7 +583,7 @@ class WikiResearchFoundation:
                 external_recovery_allowed=external_recovery_allowed,
             )
         )
-        return "DEFER_EXTERNAL_WORK" in decision.reasons
+        return decision.outcome == "USE_WIKI_INVENTORY"
 
     def approved_inventory(
         self, profile_id: str | None, *, limit: int = 50

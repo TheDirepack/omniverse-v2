@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -361,3 +362,27 @@ def test_entailment_tie_abstains() -> None:
 def test_invalid_entailment_response_is_rejected(payload: dict) -> None:
     with pytest.raises(DecisionModelError):
         parse_entailment(payload)
+
+
+@pytest.mark.asyncio
+async def test_local_nli_uses_separate_model_and_abstains_on_failure() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        config = V2Config.from_env()
+        config = replace(
+            config,
+            decision_model_runtime="local",
+            decision_model_entailment_model="dedicated-nli",
+        )
+        models = build_decision_models(config, client)
+        result = await models.entailment.score("The engine runs.", "The engine runs.")
+    assert result.ambiguous
+    assert result.entailment == 0.0
+    assert len(calls) == 1
+    assert calls[0][0] == "/v1/entailment"
+    assert calls[0][1]["model"] == "dedicated-nli"

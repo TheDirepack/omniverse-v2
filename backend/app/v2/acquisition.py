@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import socket
 from contextlib import suppress
@@ -419,7 +420,7 @@ class HttpxTransport:
 def canonicalize_url(url: str) -> str:
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if (
         scheme not in {"http", "https"}
         or not host
@@ -429,12 +430,17 @@ def canonicalize_url(url: str) -> str:
         raise UrlPolicyError(
             "URL must be an absolute http/https URL without credentials"
         )
+    try:
+        host_ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_ip = None
+    netloc_host = f"[{host}]" if host_ip is not None and host_ip.version == 6 else host
     port = parsed.port
-    netloc = host
+    netloc = netloc_host
     if port is not None and not (
         (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     ):
-        netloc = f"{host}:{port}"
+        netloc = f"{netloc_host}:{port}"
     return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, ""))
 
 

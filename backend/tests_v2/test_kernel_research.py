@@ -156,6 +156,11 @@ def test_research_kernel_keeps_contradicted_fields_out_of_canon() -> None:
         item.model == "audit_batch" and item.outcome == "CONTRADICTED"
         for item in result.decisions
     )
+    assert any(
+        item.model == "completion"
+        and "INVALIDATING_CONFLICTS_OPEN" in item.reasons
+        for item in result.decisions
+    )
 
 
 @pytest.mark.unit
@@ -230,7 +235,23 @@ def test_gap_loop_keeps_unofficial_rejected_on_empty_later_loop() -> None:
         def extract(self, brief, questions, sources):
             if not sources:
                 return ()
-            return super().extract(brief, questions, sources)
+            source = sources[0]
+            scope = brief.scope
+            return (
+                EvidenceFragment(
+                    fragment_id="frag-1",
+                    question_id="q-output",
+                    source_id=source.source_id,
+                    excerpt="The engine produces 40 MW.",
+                    support_role="SUPPORTS",
+                    world_id=scope.world_id,
+                    subject_ids=scope.subject_ids,
+                    continuity=scope.continuity,
+                    era_or_timepoint=scope.era_or_timepoint,
+                    branch_id=scope.branch_id,
+                    conditions=scope.conditions,
+                ),
+            )
 
     result = ResearchKernel().run(_brief(max_gap_loops=1), _UnofficialThenEmpty())
     assert result.outcome == "PARTIAL"
@@ -362,5 +383,69 @@ def test_research_kernel_does_not_synthesize_rejected_evidence() -> None:
         item.model == "evidence_routing"
         and item.subject_id == "frag-wrong"
         and item.destination == "REJECT"
+        for item in result.decisions
+    )
+
+
+@pytest.mark.unit
+def test_research_kernel_revalidates_acquired_source_against_fetch_candidate() -> None:
+    class _BaitAndSwitchPorts(_HappyPorts):
+        def acquire(self, brief, questions, candidates):
+            candidate = candidates[0]
+            return (
+                AcquiredSource(
+                    source_id=candidate.source_id,
+                    url="http://127.0.0.1/secret",
+                    source_class=candidate.source_class,
+                    lineage_id=candidate.lineage_id,
+                    body="The engine produces 40 MW.",
+                    resolved_addresses=("127.0.0.1",),
+                ),
+            )
+
+        def extract(self, brief, questions, sources):
+            assert sources == ()
+            return ()
+
+        def synthesize(self, brief, fragments):
+            return ()
+
+        def audit(self, brief, proposals, fragments):
+            return ()
+
+    result = ResearchKernel().run(_brief(max_gap_loops=0), _BaitAndSwitchPorts())
+    assert result.outcome != "COMPLETE"
+    assert result.canon == ()
+    assert any(
+        item.reasons
+        in {("NON_PUBLIC_ADDRESS",), ("ACQUIRED_SOURCE_MISMATCH",)}
+        for item in result.decisions
+    )
+
+
+@pytest.mark.unit
+def test_research_kernel_loop_zero_without_discovery_is_not_new_evidence() -> None:
+    class _EmptyDiscoveryPorts(_HappyPorts):
+        def discover(self, brief, questions):
+            return ()
+
+        def acquire(self, brief, questions, candidates):
+            assert candidates == ()
+            return ()
+
+        def extract(self, brief, questions, sources):
+            return ()
+
+        def synthesize(self, brief, fragments):
+            return ()
+
+        def audit(self, brief, proposals, fragments):
+            return ()
+
+    result = ResearchKernel().run(_brief(max_gap_loops=1), _EmptyDiscoveryPorts())
+    assert result.outcome == "PARTIAL"
+    assert result.loop_count == 0
+    assert any(
+        item.model == "gap_batch" and "DIMINISHING_RETURNS" in item.reasons
         for item in result.decisions
     )

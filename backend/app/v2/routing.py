@@ -386,24 +386,8 @@ class ProviderRouter:
                 )
             )
         route_batch = decide_route_batch(RouteBatchInputs(tuple(route_inputs)))
-        selected_ids = set(route_batch.ids_for("TRY"))
-        for decision in route_batch.for_destination("SKIP"):
+        for decision in route_batch.decisions:
             snapshot = snapshot_by_id[decision.subject_id]
-            skip_data = {
-                "candidate_id": snapshot[0],
-                "provider_id": snapshot[8],
-                "model_id": snapshot[2],
-                "reason": decision.reasons[0],
-            }
-            if decision.reasons[0] == "STRUCTURED_OUTPUT_INVALID":
-                skip_data["provider_model_id"] = snapshot[1]
-            self._log(
-                "route.candidate.skipped",
-                "Candidate skipped",
-                data=skip_data,
-                **correlation,
-            )
-        for snapshot in snapshots:
             (
                 candidate_id,
                 provider_model_id,
@@ -418,25 +402,24 @@ class ProviderRouter:
                 _candidate_cooldown,
                 credential_refs,
             ) = snapshot
-            candidate_retryable: ProviderError | None = None
-            adapter = self.adapters.get(provider_id)
-            subject_id = f"{candidate_id}:{provider_model_id}"
-            if subject_id not in selected_ids:
-                continue
-            if (candidate_id, provider_model_id) in unavailable_candidate_executions:
+            if decision.destination == "SKIP":
+                skip_data = {
+                    "candidate_id": candidate_id,
+                    "provider_id": provider_id,
+                    "model_id": model_name,
+                    "reason": decision.reasons[0],
+                }
+                if decision.reasons[0] == "STRUCTURED_OUTPUT_INVALID":
+                    skip_data["provider_model_id"] = provider_model_id
                 self._log(
                     "route.candidate.skipped",
                     "Candidate skipped",
-                    data={
-                        "candidate_id": candidate_id,
-                        "provider_id": provider_id,
-                        "model_id": model_name,
-                        "provider_model_id": provider_model_id,
-                        "reason": "STRUCTURED_OUTPUT_INVALID",
-                    },
+                    data=skip_data,
                     **correlation,
                 )
                 continue
+            candidate_retryable: ProviderError | None = None
+            adapter = self.adapters.get(provider_id)
             for credential_id, opaque_ref in credential_refs:
                 if credential_id in unavailable_credential_ids:
                     continue

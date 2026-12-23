@@ -401,17 +401,25 @@ def preprocess_document(
             for score, index in scored
             if passages[index].kind not in {"title", "heading"}
         ]
+        heading_only = not body_matches
         ordered = sorted(body_matches or scored)
         for score, index in ordered:
             matched_section = passages[index].section_index
-            neighbors = [
-                candidate
-                for candidate in range(
-                    max(0, index - adjacent_passages),
-                    min(len(passages), index + adjacent_passages + 1),
-                )
-                if passages[candidate].section_index == matched_section
-            ]
+            if heading_only:
+                neighbors = [
+                    candidate
+                    for candidate, passage in enumerate(passages)
+                    if passage.section_index == matched_section
+                ]
+            else:
+                neighbors = [
+                    candidate
+                    for candidate in range(
+                        max(0, index - adjacent_passages),
+                        min(len(passages), index + adjacent_passages + 1),
+                    )
+                    if passages[candidate].section_index == matched_section
+                ]
             neighbors.sort(
                 key=lambda candidate: (
                     passages[candidate].kind in {"title", "heading"},

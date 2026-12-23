@@ -431,6 +431,21 @@ def test_plain_text_normalization_and_targeting_are_bounded_and_do_not_broaden()
         "The NCR Heavy Trooper wears reinforced metal armor.",
     ]
 
+    heading_only = preprocess_document(
+        "# Fusion Engine\n\nIt produces 40 MW of continuous output.",
+        "text/plain",
+        keywords=("fusion",),
+        max_selected_passages=2,
+    )
+    assert any(
+        passage.kind not in {"title", "heading"}
+        for passage in heading_only.selected_passages
+    )
+    selected_text = " ".join(
+        passage.text for passage in heading_only.selected_passages
+    )
+    assert "40 MW" in selected_text
+
     long_headed = preprocess_document(
         "# Title\n\n" + "\n\n".join(f"Body fact {index}." for index in range(1, 6)),
         "text/plain",

@@ -42,19 +42,19 @@ if [[ "$*" == *"--strict"* ]]; then
     info "Strict mode: running additional checks..."
 
     if [ -f "${VENV_DIR}/mypy" ]; then
-        "${VENV_DIR}/mypy" "$BASE_DIR/backend/app/v2" || warn "mypy found issues"
+        "${VENV_DIR}/mypy" "$BASE_DIR/backend/app/v2" "$BASE_DIR/backend/app/kernel" || warn "mypy found issues"
     else
         warn "mypy not installed, skipping"
     fi
 
     if [ -f "$BANDIT" ]; then
-        "$BANDIT" -r "$BASE_DIR/backend/app/v2" || warn "bandit found issues"
+        "$BANDIT" -r "$BASE_DIR/backend/app/v2" "$BASE_DIR/backend/app/kernel" || warn "bandit found issues"
     else
         warn "bandit not installed, skipping"
     fi
 
     if [ -f "$PYLINT" ]; then
-        "$PYLINT" "$BASE_DIR/backend/app/v2" || warn "pylint found issues"
+        "$PYLINT" "$BASE_DIR/backend/app/v2" "$BASE_DIR/backend/app/kernel" || warn "pylint found issues"
     else
         warn "pylint not installed, skipping"
     fi

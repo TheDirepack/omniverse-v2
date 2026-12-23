@@ -61,7 +61,7 @@ def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
         return _block("SCHEME_NOT_ALLOWED")
     if parts.username or parts.password:
         return _block("CREDENTIALS_NOT_ALLOWED")
-    host = parts.hostname
+    host = (parts.hostname or "").rstrip(".")
     if not host:
         return _block("HOST_REQUIRED")
     loopback_host = host.lower() in {"localhost", "localhost.localdomain"}
@@ -71,11 +71,7 @@ def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
         host_ip = ipaddress.ip_address(host)
     except ValueError:
         host_ip = None
-    if (
-        host_ip is not None
-        and not inputs.allow_private
-        and not host_ip.is_global
-    ):
+    if host_ip is not None and not inputs.allow_private and _blocked_address(host_ip):
         return _block("NON_PUBLIC_ADDRESS")
     if not inputs.resolved_addresses:
         return _block("DNS_UNRESOLVED")
@@ -84,7 +80,7 @@ def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
             parsed = ipaddress.ip_address(address)
         except ValueError:
             return _block("UNPARSEABLE_ADDRESS")
-        if not inputs.allow_private and not parsed.is_global:
+        if not inputs.allow_private and _blocked_address(parsed):
             return _block("NON_PUBLIC_ADDRESS")
     return Decision(
         model="acquisition_url",
@@ -92,6 +88,18 @@ def decide_acquisition_url(inputs: AcquisitionUrlInputs) -> Decision:
         allowed=True,
         reasons=("URL_POLICY_SATISFIED",),
         destination="FETCH",
+    )
+
+
+def _blocked_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(
+        address.is_multicast
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_unspecified
+        or not address.is_global
     )
 
 

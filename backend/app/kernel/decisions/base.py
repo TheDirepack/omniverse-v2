@@ -47,7 +47,12 @@ class DecisionBatch:
         )
 
     def by_subject(self) -> dict[str, Decision]:
-        return {item.subject_id: item for item in self.decisions}
+        mapping: dict[str, Decision] = {}
+        for item in self.decisions:
+            if item.subject_id in mapping:
+                raise ValueError("duplicate subject_id")  # noqa: TRY003
+            mapping[item.subject_id] = item
+        return mapping
 
 
 class DecisionRejectedError(ValueError):

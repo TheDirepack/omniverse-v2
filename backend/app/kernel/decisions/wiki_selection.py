@@ -57,10 +57,10 @@ def match_score(page: WikiPageView, question: WikiQuestionView) -> int:
         *((alias, 3) for alias in page.aliases),
         *((term, 2) for term in page.section_terms),
     ):
-        normalized = " ".join(_TERM_PATTERN.findall(str(text).casefold()))
-        if normalized and normalized in request_text:
+        page_terms = _terms(str(text))
+        if page_terms and page_terms <= request_terms:
             score += weight * 10
-        score += weight * len(_terms(str(text)) & request_terms)
+        score += weight * len(page_terms & request_terms)
     return score
 
 

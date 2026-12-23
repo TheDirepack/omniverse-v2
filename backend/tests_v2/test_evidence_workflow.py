@@ -41,15 +41,12 @@ from app.v2.models import (
 )
 from app.v2.preprocessing import ModelPreprocessResult, PreprocessingStatus
 from app.v2.projections import ResearchQueryService
+from app.v2.prompts import PROMPTS
 from app.v2.providers import ErrorClass, ModelResponse, ProviderError, Usage
 from app.v2.research_runs import ResearchRunKernel
 from app.v2.search import SearchBlockedError
-from app.v2.workflow import (
-    PROMPTS,
-    ResearchWorkflow,
-    _resolve_fragment_id,
-    _scoped_model_id,
-)
+from app.v2.workflow import ResearchWorkflow
+from app.v2.workflow_support import _resolve_fragment_id, _scoped_model_id
 
 
 class FakeRouter:
@@ -508,6 +505,113 @@ async def test_synthesis_receives_canonical_target_and_evidence_scopes(
 
 
 @pytest.mark.asyncio
+async def test_synthesis_excludes_fragments_rejected_by_evidence_routing(
+    workflow_parts,
+) -> None:
+    engine, blobs = workflow_parts
+
+    class RoutingRouter(FakeRouter):
+        synthesis_ids: list[str]
+
+        async def complete(self, task, request, requirements):
+            if task == "research.extract":
+                payload = self.responses[task][0]
+                extra = dict(payload["fragments"][0])
+                extra["fragment_id"] = "fragment-other"
+                extra["subject_ids"] = ["other-engine"]
+                extra["exact_excerpt"] = payload["fragments"][0]["exact_excerpt"]
+                payload = {
+                    "fragments": [*payload["fragments"], extra],
+                }
+                self.responses[task][0] = payload
+            if task == "research.synthesize":
+                context = json.loads(request.messages[-1]["content"])
+                self.synthesis_ids = list(context["task"]["fragment_ids"])
+                self.synthesis_subjects = {
+                    subject
+                    for item in context["evidence"]
+                    for subject in item.get("scope", {}).get("subject_ids", [])
+                }
+            return await super().complete(task, request, requirements)
+
+    router = RoutingRouter(responses())
+    kernel = ResearchRunKernel(engine)
+    run = kernel.create(
+        CreateResearchRun(
+            objective="Document fusion engine",
+            scope={"continuity": "prime", "subject_ids": ["fusion-engine"]},
+            targets=(ResearchRunTargetInput(world_id="world-1"),),
+        ),
+        "synthesis-routing-filter",
+    )
+    await ResearchWorkflow(
+        engine, kernel, router, FakeSearch(), FakeAcquisition(engine, blobs)
+    ).run(run.id, stop_after=StepKind.SYNTHESIZE)
+    assert router.synthesis_ids
+    assert router.synthesis_subjects == {"fusion-engine"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_gap_loop_keeps_durable_canon_when_later_loop_finds_nothing(
+    workflow_parts,
+) -> None:
+    engine, blobs = workflow_parts
+    values = responses()
+    plan = values["research.plan"][0]
+    plan["questions"].append(
+        {
+            "id": "q2",
+            "priority": 2,
+            "question": "What is the engine output?",
+            "queries": ["fusion engine output"],
+            "source_budget": 1,
+            "stop_conditions": ["one primary source"],
+        }
+    )
+    values["research.plan"].append(plan)
+    values["research.extract"].append({"fragments": []})
+    values["research.synthesize"].append(values["research.synthesize"][0])
+    values["research.audit"].append(values["research.audit"][0])
+    values["research.summary"].append(values["research.summary"][0])
+    router = FakeRouter(values)
+    kernel = ResearchRunKernel(engine)
+    run = kernel.create(command(), "durable-canon-gap-loop")
+
+    class FailLaterAcquisition(FakeAcquisition):
+        async def acquire(self, *args, **kwargs):
+            if self.calls >= 1:
+                self.calls += 1
+                raise RuntimeError("later loop acquisition failed")
+            return await super().acquire(*args, **kwargs)
+
+    class LaterOutputSearch(FakeSearch):
+        def __init__(self) -> None:
+            self.output_calls = 0
+
+        async def search(self, query: str, *, limit: int):
+            if "output" in query:
+                self.output_calls += 1
+                if self.output_calls == 1:
+                    return ()
+            return await super().search(query, limit=limit)
+
+    result = await ResearchWorkflow(
+        engine,
+        kernel,
+        router,
+        LaterOutputSearch(),
+        FailLaterAcquisition(engine, blobs),
+        max_gap_loops=1,
+    ).run(run.id)
+    assert result.outcome.value == "PARTIAL"
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(CanonNode)) == 1
+        gaps = [gap.gap_json for gap in session.scalars(select(ResearchGapRecord))]
+    assert all("NO_ACCEPTED_CANON" not in gap.get("reasons", []) for gap in gaps)
+
+
+@pytest.mark.asyncio
 async def test_out_of_scope_proposal_at_synthesize_proceeds_provisionally(
     workflow_parts,
 ) -> None:
@@ -625,20 +729,29 @@ async def test_integrate_rechecks_eligibility_despite_auditor_accept(
 
     assert result.outcome is not None and result.outcome.value == "PARTIAL"
     assert all(step.status.value == "SUCCEEDED" for step in result.steps)
-    assert "research.audit" in router.calls
     assert "research.summary" not in router.calls
+    evidence_scope_rejected = bool(
+        evidence_change and "support_role" not in evidence_change
+    )
+    if evidence_scope_rejected:
+        assert "research.synthesize" not in router.calls
+    else:
+        assert "research.audit" in router.calls
     with Session(engine) as session:
         for model in (CanonNode, CanonNodeRevision, NodeEvidence, IntegrationEffect):
             assert session.scalar(select(func.count()).select_from(model)) == 0
         gaps = [gap.gap_json for gap in session.scalars(select(ResearchGapRecord))]
-    assert any(
-        gap["reason"] == "REJECTED_AT_VERIFY"
-        and gap["proposal_id"] == "proposal-fusion"
-        and gap["field_name"] == "name"
-        and gap["verdict"] == "REJECT"
-        and gap["reason_code"] == reason
-        for gap in gaps
-    )
+    if evidence_scope_rejected:
+        assert any(gap["reason"] == "INSUFFICIENT_EVIDENCE" for gap in gaps)
+    else:
+        assert any(
+            gap["reason"] == "REJECTED_AT_VERIFY"
+            and gap["proposal_id"] == "proposal-fusion"
+            and gap["field_name"] == "name"
+            and gap["verdict"] == "REJECT"
+            and gap["reason_code"] == reason
+            for gap in gaps
+        )
 
 
 @pytest.mark.asyncio
@@ -1617,6 +1730,43 @@ async def test_excerpt_found_only_in_minicpm_readability_is_rejected(workflow_pa
 
 
 @pytest.mark.asyncio
+async def test_v2_excerpt_grounding_rejects_text_missing_from_source_body(
+    workflow_parts,
+):
+    engine, blobs = workflow_parts
+
+    class DivergentBodyAcquisition(FakeAcquisition):
+        async def acquire(self, *args, **kwargs):
+            result = await super().acquire(*args, **kwargs)
+            return __import__("dataclasses").replace(
+                result,
+                readability_text="The acquired source body omits the excerpt.",
+                extract="The acquired source body omits the excerpt.",
+            )
+
+    kernel = ResearchRunKernel(engine)
+    run = kernel.create(command(), "v2-excerpt-grounding")
+    result = await ResearchWorkflow(
+        engine,
+        kernel,
+        FakeRouter(responses()),
+        FakeSearch(),
+        DivergentBodyAcquisition(engine, blobs),
+    ).run(run.id, stop_after=StepKind.EXTRACT)
+    extract = next(step for step in result.steps if step.kind is StepKind.EXTRACT)
+    assert extract.status.value == "SUCCEEDED"
+    with Session(engine) as session:
+        assert list(session.scalars(select(EvidenceFragment))) == []
+        checkpoint = session.scalars(
+            select(Checkpoint).order_by(Checkpoint.created_at.desc())
+        ).first()
+    reasons = {
+        item["reason"] for item in checkpoint.state_json["extraction_rejections"]
+    }
+    assert reasons == {"EXCERPT_NOT_IN_SOURCE"}
+
+
+@pytest.mark.asyncio
 async def test_excerpt_locator_must_identify_selected_authoritative_passage(
     workflow_parts,
 ):
@@ -2094,8 +2244,7 @@ async def test_actionable_gap_loops_once_then_finishes_partial(workflow_parts):
     ).run(run.id)
 
     assert result.outcome.value == "PARTIAL"
-    assert router.calls == ["research.plan", "research.plan"]
-    assert [step.kind for step in result.steps[10:]] == list(StepKind)[1:]
+    assert router.calls == ["research.plan"]
     gaps = ResearchQueryService(engine).gaps_conflicts(run.id)["gaps"]
     assert gaps[0]["reason"] == "INSUFFICIENT_EVIDENCE"
     assert gaps[0]["loop_cap"] == 1
@@ -2123,7 +2272,10 @@ async def test_replanning_does_not_extract_historical_question_leads(workflow_pa
     next_plan = responses()["research.plan"][0]
     next_plan["questions"][0]["id"] = "q2"
     values["research.plan"].append(next_plan)
-    values["research.synthesize"] = [{"proposals": [], "relationships": []}]
+    values["research.synthesize"] = [
+        {"proposals": [], "relationships": []},
+        {"proposals": [], "relationships": []},
+    ]
     router = FakeRouter(values)
     acquisition = FakeAcquisition(engine, blobs)
     kernel = ResearchRunKernel(engine)
@@ -2138,7 +2290,11 @@ async def test_replanning_does_not_extract_historical_question_leads(workflow_pa
     ]
     assert all(step.status.value == "SUCCEEDED" for step in result.steps)
     assert router.calls == [
-        "research.plan", "research.extract", "research.synthesize", "research.plan",
+        "research.plan",
+        "research.extract",
+        "research.synthesize",
+        "research.plan",
+        "research.synthesize",
     ]
     assert acquisition.calls == 1
     with Session(engine) as session:
@@ -2147,7 +2303,7 @@ async def test_replanning_does_not_extract_historical_question_leads(workflow_pa
         assert workspace.brief_json["plan"]["questions"][0]["id"] == "q2"
         assert workspace.brief_json["leads"] == []
         assert workspace.brief_json["acquired"] == []
-        assert workspace.brief_json["question_fragment_ids"] == {}
+        assert workspace.brief_json["question_fragment_ids"]["q1"]
         gaps = [gap.gap_json for gap in session.scalars(select(ResearchGapRecord))]
     assert any(
         gap["question_id"] == "q2" and gap["reason"] == "INSUFFICIENT_EVIDENCE"

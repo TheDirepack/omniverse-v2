@@ -17,6 +17,7 @@ from app.v2.acquisition import (
     LeadOnlyResult,
     NonSuccessResponseError,
     UrlPolicyError,
+    canonicalize_url,
 )
 from app.v2.blobs import BlobIntegrityError, BlobStore
 from app.v2.db import bootstrap_schema, create_sqlite_engine
@@ -53,6 +54,56 @@ class Transport:
     ) -> HttpResponse:
         self.calls += 1
         return self.responses.pop(0)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://[::1]/", "http://[::1]/"),
+        ("http://[::1]:8080/secret", "http://[::1]:8080/secret"),
+        (
+            "https://[2001:4860:4860::8888]/",
+            "https://[2001:4860:4860::8888]/",
+        ),
+        (
+            "https://[2001:4860:4860::8888]:8443/dns",
+            "https://[2001:4860:4860::8888]:8443/dns",
+        ),
+    ],
+)
+def test_canonicalize_url_preserves_ipv6_brackets(url: str, expected: str) -> None:
+    assert canonicalize_url(url) == expected
+
+
+@pytest.mark.asyncio
+async def test_policy_snapshot_resolves_canonical_ipv6_literals() -> None:
+    service = AcquisitionService(
+        None,
+        BlobStore(Path("/tmp/opencode/unused-blobs")),
+        Resolver(
+            {
+                "::1": ("::1",),
+                "2001:4860:4860::8888": ("2001:4860:4860::8888",),
+            }
+        ),
+        Transport([]),
+    )
+    loopback = await service.policy_snapshot("http://[::1]/", AcquisitionPolicy())
+    loopback_port = await service.policy_snapshot(
+        "http://[::1]:8080/secret", AcquisitionPolicy()
+    )
+    public = await service.policy_snapshot(
+        "https://[2001:4860:4860::8888]/", AcquisitionPolicy()
+    )
+    public_port = await service.policy_snapshot(
+        "https://[2001:4860:4860::8888]:8443/dns", AcquisitionPolicy()
+    )
+    assert loopback.url == "http://[::1]/"
+    assert loopback.resolved_addresses == ("::1",)
+    assert loopback_port.url == "http://[::1]:8080/secret"
+    assert public.url == "https://[2001:4860:4860::8888]/"
+    assert public.resolved_addresses == ("2001:4860:4860::8888",)
+    assert public_port.url == "https://[2001:4860:4860::8888]:8443/dns"
 
 
 @pytest.mark.asyncio

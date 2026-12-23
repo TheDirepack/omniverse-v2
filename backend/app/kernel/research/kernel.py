@@ -4,7 +4,9 @@ from dataclasses import dataclass, field
 
 from app.kernel.decisions.acquisition import (
     AcquisitionCandidate,
+    AcquisitionUrlInputs,
     decide_acquisition_batch,
+    decide_acquisition_url,
 )
 from app.kernel.decisions.audit import ProposalAuditView, decide_audit_batch
 from app.kernel.decisions.base import Decision, DecisionBatch
@@ -131,11 +133,42 @@ class ResearchKernel:
                 if allowed_candidates
                 else ()
             )
-            allowed_sources = tuple(
-                source for source in sources if source.source_id in allowed_ids
-            )
-            for source in allowed_sources:
+            candidate_by_id = {
+                candidate.source_id: candidate for candidate in allowed_candidates
+            }
+            allowed_sources = []
+            for source in sources:
+                candidate = candidate_by_id.get(source.source_id)
+                if candidate is None:
+                    continue
+                acquired_decision = decide_acquisition_url(
+                    AcquisitionUrlInputs(
+                        url=source.url,
+                        resolved_addresses=source.resolved_addresses,
+                    )
+                )
+                if not acquired_decision.allowed:
+                    state.decisions.append(acquired_decision)
+                    continue
+                if (
+                    source.url != candidate.url
+                    or tuple(source.resolved_addresses)
+                    != tuple(candidate.resolved_addresses)
+                ):
+                    state.decisions.append(
+                        Decision(
+                            model="acquisition_url",
+                            outcome="BLOCK",
+                            allowed=False,
+                            reasons=("ACQUIRED_SOURCE_MISMATCH",),
+                            subject_id=source.source_id,
+                            destination="BLOCK",
+                        )
+                    )
+                    continue
+                allowed_sources.append(source)
                 state.sources[source.source_id] = source
+            allowed_sources = tuple(allowed_sources)
 
             fragments = ports.extract(brief, questions, allowed_sources)
             grounding = decide_excerpt_grounding(
@@ -164,7 +197,7 @@ class ResearchKernel:
                 state.question_fragments.setdefault(fragment.question_id, []).append(
                     fragment.fragment_id
                 )
-            state.new_evidence = bool(set(state.fragments) - before) or loop_count == 0
+            state.new_evidence = bool(set(state.fragments) - before)
 
             evidence_batch = decide_evidence_routing(
                 EvidenceRoutingInputs(
@@ -234,10 +267,12 @@ class ResearchKernel:
             state.rejected_at_verify = bool(audit_batch.ids_for("HOLD")) or bool(
                 promotion_batch.ids_for("REJECT")
             )
+            duplicate_promotions = 0
             for decision in promotion_batch.for_destination("CANON"):
                 proposal, item = field_lookup[decision.subject_id]
                 key = (proposal.proposal_id, item.name)
                 if key in state.promoted_keys:
+                    duplicate_promotions += 1
                     continue
                 state.promoted_keys.add(key)
                 state.accepted_fragment_ids.update(item.supporting_ids)
@@ -278,9 +313,13 @@ class ResearchKernel:
                     planned_question_ids=frozenset(planned_ids),
                     resolved_question_ids=frozenset(resolved),
                     provenance_rate=provenance_rate,
-                    unresolved_invalidating_conflicts=0,
-                    unresolved_audit_decisions=0,
-                    duplicate_promotions=0,
+                    unresolved_invalidating_conflicts=sum(
+                        1
+                        for item in verdicts
+                        if item.verdict == "CONTRADICTED"
+                    ),
+                    unresolved_audit_decisions=len(audit_batch.ids_for("HOLD")),
+                    duplicate_promotions=duplicate_promotions,
                     accepted_or_reused_canon=bool(state.canon),
                     rejected_at_verify=state.rejected_at_verify,
                 )

@@ -346,6 +346,30 @@ def test_acquisition_url_blocks_private_and_non_http_targets() -> None:
         )
     )
     assert allowed.allowed
+    google_dns = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="https://dns.google/resolve", resolved_addresses=("8.8.8.8",)
+        )
+    )
+    assert google_dns.allowed
+    multicast = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="http://224.0.0.1/group", resolved_addresses=("224.0.0.1",)
+        )
+    )
+    assert multicast.reasons == ("NON_PUBLIC_ADDRESS",)
+    ipv6_multicast = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="http://[ff02::1]/group", resolved_addresses=("ff02::1",)
+        )
+    )
+    assert ipv6_multicast.reasons == ("NON_PUBLIC_ADDRESS",)
+    localhost_dot = decide_acquisition_url(
+        AcquisitionUrlInputs(
+            url="http://localhost./", resolved_addresses=("127.0.0.1",)
+        )
+    )
+    assert localhost_dot.reasons == ("LOOPBACK_HOST",)
     blocked = decide_acquisition_url(
         AcquisitionUrlInputs(
             url="http://127.0.0.1/secret", resolved_addresses=("127.0.0.1",)
@@ -549,6 +573,39 @@ def test_batch_models_place_every_item_in_one_pass() -> None:
     )
     assert grounding.ids_for("KEEP") == ("ok",)
     assert grounding.ids_for("REJECT") == ("bad",)
+
+    from app.kernel.decisions.base import Decision, DecisionBatch
+    from app.kernel.decisions.wiki_selection import (
+        match_score,
+    )
+
+    duplicate = DecisionBatch(
+        model="test",
+        decisions=(
+            Decision("test", "A", True, subject_id="same"),
+            Decision("test", "B", True, subject_id="same"),
+        ),
+    )
+    with pytest.raises(ValueError, match="duplicate subject_id"):
+        duplicate.by_subject()
+
+    war = match_score(
+        WikiPageView("p-war", "https://wiki.test/War", "War", (), ()),
+        WikiQuestionView("q", "hardware warranty", ("hardware warranty",), 1, 1),
+    )
+    ash = match_score(
+        WikiPageView("p-ash", "https://wiki.test/Ash", "Ash", (), ()),
+        WikiQuestionView("q", "flash point", ("flash point",), 1, 1),
+    )
+    ion = match_score(
+        WikiPageView("p-ion", "https://wiki.test/Ion", "Ion", (), ()),
+        WikiQuestionView("q", "fusion engine", ("fusion engine",), 1, 1),
+    )
+    man = match_score(
+        WikiPageView("p-man", "https://wiki.test/Man", "Man", (), ()),
+        WikiQuestionView("q", "Mandalore", ("Mandalore",), 1, 1),
+    )
+    assert war == ash == ion == man == 0
 
     wiki = decide_wiki_selection(
         WikiSelectionInputs(

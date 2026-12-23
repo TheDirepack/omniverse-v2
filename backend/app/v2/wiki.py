@@ -30,7 +30,7 @@ from app.kernel.decisions.wiki_selection import (
     WikiQuestionView,
     WikiSelectionInputs,
     decide_wiki_selection,
-    select_wiki_pages,
+    match_score,
 )
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
@@ -499,16 +499,36 @@ class WikiResearchFoundation:
             terminal_page_ids=terminal_page_ids,
         )
         selection_batch = decide_wiki_selection(selection_inputs)
-        acquire_ids = set(selection_batch.ids_for("ACQUIRE"))
-        assignments = tuple(
-            assignment
-            for assignment in select_wiki_pages(selection_inputs)
-            if assignment.page_id in acquire_ids
-        )
+        questions_by_id = {
+            question.question_id: question for question in selection_inputs.questions
+        }
+        pages_view = {page.page_id: page for page in selection_inputs.pages}
+        assignments = []
+        for decision in selection_batch.for_destination("ACQUIRE"):
+            page = pages_view[decision.subject_id]
+            question_ids = decision.reasons
+            assignments.append(
+                WikiQueueSelection(
+                    queue_id="",
+                    inventory_page_id=page.page_id,
+                    canonical_url=page.canonical_url,
+                    title=page.title,
+                    question_ids=question_ids,
+                    priority=min(
+                        questions_by_id[question_id].priority
+                        for question_id in question_ids
+                    ),
+                    score=max(
+                        match_score(page, questions_by_id[question_id])
+                        for question_id in question_ids
+                    ),
+                )
+            )
+        assignments = tuple(assignments)
         output: list[WikiQueueSelection] = []
         with Session(self.engine) as session, session.begin():
             for assignment in assignments:
-                page = pages_by_id[assignment.page_id]
+                page = pages_by_id[assignment.inventory_page_id]
                 question_ids = assignment.question_ids
                 queue = session.scalar(
                     select(WikiPageQueue).where(

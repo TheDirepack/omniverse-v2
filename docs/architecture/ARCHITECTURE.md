@@ -46,7 +46,7 @@ problems are structural:
 
 | Problem | Where it shows up | Why it matters |
 |---|---|---|
-| God modules | `workflow.py` (~2,300 lines), `views.py` (~1,900), `acquisition.py` (~1,400) | Decisions, SQL, prompts, retries, and HTTP live together |
+| God modules | `workflow.py` is now the scout/acquire executor; extract through complete live in `research_pipeline.py`. `views.py` (~1,900) and `acquisition.py` (~1,400) still concentrate HTTP and presentation | Decisions, SQL, prompts, retries, and HTTP previously lived together |
 | Implicit policy | Promotion, completion, wiki-first deferral, routing skips, and gap loops were inline conditionals | Behavior is hard to test without the whole runtime |
 | Scattered state | Run kernel, workflow checkpoints, wiki queues, provider health, and UI persistence each encode control flow | Recovery and completion are difficult to reason about |
 | Documentation drift | `docs/rebuild/`, `docs/RECONSTRUCTION_GUIDE/`, `docs/CODEMAPS_V2/`, and archive notes disagree about what is current | Agents and humans reconstruct the wrong system |
@@ -117,9 +117,9 @@ Rules:
 | `question_batch` | Which planned questions are resolved? | `RESOLVED`, `GAP` |
 | `gap_batch` | Which gaps retry, and which become unknowns? | `RETRY`, `UNKNOWN` |
 
-Single-item helpers remain for isolated validation. The kernel, routing, wiki
-selection, acquisition, audit, and promotion paths load a snapshot, ask one
-batch model, then execute only the destinations that batch returned.
+Batch models are the runtime API. Single-item helpers remain only where a
+batch pass still needs a per-item policy. Wiki selection and provider routing
+execute the destinations from one batch pass.
 
 ### What decision models cannot do
 
@@ -141,7 +141,10 @@ backend/app/kernel/
   decisions/          # pure policies
   research/           # in-memory research loop and ports
   __main__.py         # deterministic demonstration
-backend/app/v2/       # current deployed runtime; now calls kernel decisions
+backend/app/v2/
+  workflow.py         # run lifecycle, scout, acquire
+  research_pipeline.py  # extract, synthesize, audit, integrate, complete
+  prompts.py / workflow_support.py
 ```
 
 The in-memory kernel is runnable without providers or SQLite:
@@ -162,9 +165,11 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.kernel
 - This architecture record and a follow-up roadmap.
 - Removal of tracked `.superpowers/` local state.
 
-The deployed HTTP/HTMX application is unchanged in behavior. This pass makes the
-decision layer real and shared; it does not yet replace persistence, views, or
-provider adapters.
+The deployed HTTP/HTMX application still serves the same surfaces. Kernel
+decisions now fail closed on DNS, credentials, multicast, excerpt grounding,
+empty source policy, and missing canon. V2 synthesis uses the same grounding
+and evidence-routing contracts, gap loops keep durable canon and accumulated
+fragments, and IPv6 literals stay bracketed through canonicalization.
 
 ## Live COMPLETE blockers
 

@@ -20,10 +20,12 @@ from app.kernel.research.ports import (
 )
 from app.v2.config import V2Config
 from app.v2.decision_models import (
+    DecisionModelError,
     HostedDecisionModelAdapter,
     LocalDecisionModelAdapter,
     build_decision_models,
     contradicted,
+    parse_entailment,
     rerank_selected_passages,
 )
 from app.v2.preprocessing import preprocess_document
@@ -326,3 +328,36 @@ def test_default_decision_model_runtime_is_offline_stub(monkeypatch) -> None:
     assert config.decision_model_runtime == "stub"
     models = build_decision_models(config, httpx.AsyncClient())
     assert models.reranker is not None
+
+
+def test_entailment_without_label_uses_scores() -> None:
+    result = parse_entailment(
+        {"entailment": 0.05, "contradiction": 0.9, "neutral": 0.05}
+    )
+    assert contradicted(result)
+
+
+def test_entailment_tie_abstains() -> None:
+    result = parse_entailment(
+        {"entailment": 0.5, "contradiction": 0.5, "neutral": 0.0}
+    )
+    assert result.ambiguous
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"entailment": float("nan"), "contradiction": 0.9, "neutral": 0.1},
+        {"entailment": 2.0, "contradiction": 0.0, "neutral": 0.0},
+        {
+            "label": "ENTAILMENT",
+            "entailment": 0.1,
+            "contradiction": 0.8,
+            "neutral": 0.1,
+        },
+    ],
+)
+def test_invalid_entailment_response_is_rejected(payload: dict) -> None:
+    with pytest.raises(DecisionModelError):
+        parse_entailment(payload)

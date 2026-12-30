@@ -1,7 +1,13 @@
-"""Deterministic offline stand-ins for ML decision models."""
+"""Offline test doubles for ML decision-model ports.
+
+These stand-ins keep `./test.sh` free of model servers. They are not
+cross-encoders, NLI verifiers, or production decision models.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import math
 import re
 
 from app.kernel.ml.ports import DecisionModelPorts, SyncDecisionModelPorts
@@ -125,6 +131,68 @@ class StubEntailment:
         return self.score(premise, hypothesis)
 
 
+def _hash_vector(text: str, dimensions: int = 32) -> tuple[float, ...]:
+    values = [0.0] * dimensions
+    for term in _terms(text):
+        digest = hashlib.sha256(term.encode()).digest()
+        values[digest[0] % dimensions] += 1.0
+    return tuple(values)
+
+
+def _cosine(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    left_norm = math.sqrt(sum(a * a for a in left))
+    right_norm = math.sqrt(sum(b * b for b in right))
+    if left_norm == 0.0 or right_norm == 0.0:
+        return 0.0
+    return dot / (left_norm * right_norm)
+
+
+class StubEmbedder:
+    """Hashed-term vectors used only as an offline recall double."""
+
+    def embed(self, texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
+        return tuple(_hash_vector(text) for text in texts)
+
+    def recall(
+        self,
+        query: str,
+        candidates: tuple[RerankCandidate, ...],
+        *,
+        top_k: int = 32,
+    ) -> tuple[str, ...]:
+        if not candidates:
+            return ()
+        query_vector = _hash_vector(query)
+        ranked = sorted(
+            candidates,
+            key=lambda candidate: (
+                -_cosine(query_vector, _hash_vector(candidate.text)),
+                candidate.candidate_id,
+            ),
+        )
+        return tuple(candidate.candidate_id for candidate in ranked[: max(1, top_k)])
+
+
+class AsyncStubEmbedder:
+    def __init__(self, inner: StubEmbedder | None = None) -> None:
+        self._inner = inner or StubEmbedder()
+
+    async def embed(self, texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
+        return self._inner.embed(texts)
+
+    async def recall(
+        self,
+        query: str,
+        candidates: tuple[RerankCandidate, ...],
+        *,
+        top_k: int = 32,
+    ) -> tuple[str, ...]:
+        return self._inner.recall(query, candidates, top_k=top_k)
+
+
 class AsyncStubReranker:
     def __init__(self, inner: StubReranker | None = None) -> None:
         self._inner = inner or StubReranker()
@@ -158,10 +226,15 @@ class AsyncStubEntailment:
 
 
 def stub_sync_decision_models() -> SyncDecisionModelPorts:
-    return SyncDecisionModelPorts(StubReranker(), StubClassifier(), StubEntailment())
+    return SyncDecisionModelPorts(
+        StubReranker(), StubClassifier(), StubEntailment(), StubEmbedder()
+    )
 
 
 def stub_decision_models() -> DecisionModelPorts:
     return DecisionModelPorts(
-        AsyncStubReranker(), AsyncStubClassifier(), AsyncStubEntailment()
+        AsyncStubReranker(),
+        AsyncStubClassifier(),
+        AsyncStubEntailment(),
+        AsyncStubEmbedder(),
     )

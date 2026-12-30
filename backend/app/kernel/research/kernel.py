@@ -26,6 +26,7 @@ from app.kernel.decisions.source_strategy import (
     SourceStrategyInputs,
     decide_source_strategy,
 )
+from app.kernel.ml.bands import DecisionBand
 from app.kernel.ml.ports import SyncDecisionModelPorts
 from app.kernel.ml.stub import stub_sync_decision_models
 from app.kernel.ml.types import RerankCandidate
@@ -302,17 +303,29 @@ class ResearchKernel:
             for question in questions
             for part in (question.question, *question.queries)
         )
-        ranked = self.decision_models.reranker.rerank(
-            query,
-            tuple(
-                RerankCandidate(candidate.source_id, candidate.url)
-                for candidate in candidates
-            ),
+        pool = tuple(
+            RerankCandidate(candidate.source_id, candidate.url)
+            for candidate in candidates
         )
+        embedder = getattr(self.decision_models, "embedder", None)
+        if embedder is not None:
+            recalled = set(embedder.recall(query, pool))
+            shortened = tuple(item for item in pool if item.candidate_id in recalled)
+            if shortened:
+                pool = shortened
+        ranked = self.decision_models.reranker.rerank(query, pool)
+        kept = {
+            item.candidate_id
+            for item in ranked
+            if item.band is not DecisionBand.REJECT
+        } or {item.candidate_id for item in ranked}
         order = {item.candidate_id: item.rank for item in ranked}
+        selected = tuple(
+            candidate for candidate in candidates if candidate.source_id in kept
+        )
         return tuple(
             sorted(
-                candidates,
+                selected or candidates,
                 key=lambda candidate: (
                     order.get(candidate.source_id, 10_000),
                     candidate.source_id,
@@ -328,7 +341,10 @@ class ResearchKernel:
             ("IN_SCOPE", "OUT_OF_SCOPE", "LEAD_ONLY"),
             context=_scope_context(brief),
         )
-        return classification.label == "IN_SCOPE"
+        return not (
+            classification.band is DecisionBand.ACCEPT
+            and classification.label in {"OUT_OF_SCOPE", "LEAD_ONLY"}
+        )
 
     def _excerpt_contradicts_question(
         self,
@@ -346,7 +362,7 @@ class ResearchKernel:
         if not question:
             return False
         score = self.decision_models.entailment.score(fragment.excerpt, question)
-        return score.label == "CONTRADICTION" and score.contradiction >= 0.55
+        return score.band is DecisionBand.REJECT
 
     def _claim_contradicted(self, item, fragments: dict[str, EvidenceFragment]) -> bool:
         premise = " ".join(
@@ -357,7 +373,7 @@ class ResearchKernel:
         if not premise:
             return False
         score = self.decision_models.entailment.score(premise, str(item.value))
-        return score.label == "CONTRADICTION" and score.contradiction >= 0.55
+        return score.band is DecisionBand.REJECT
 
 
 def _excerpt_in_source(excerpt: str, body: str | None) -> bool:

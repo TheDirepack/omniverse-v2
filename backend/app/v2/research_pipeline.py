@@ -30,6 +30,7 @@ from app.kernel.decisions.promotion import (
     SourceRef,
     decide_promotion,
 )
+from app.kernel.ml.bands import DecisionBand
 from app.v2.bootstrap import BUILTIN_POLICIES
 from app.v2.context import EvidenceItem
 from app.v2.contracts import (
@@ -44,6 +45,7 @@ from app.v2.contracts import (
 from app.v2.decision_models import (
     classify_scope,
     contradicted,
+    scope_rejected,
     score_entailment,
 )
 from app.v2.domain import GraphEdge, RunOutcome, StepKind, ensure_valid_graph
@@ -233,11 +235,8 @@ class ResearchPipelineMixin:
                         ),
                         self.decision_models.classifier,
                     )
-                    if classification.label == "OUT_OF_SCOPE":
-                        rejection_reason = "SCOPE_CLASSIFIER"
-                    elif classification.label == "LEAD_ONLY":
-                        rejection_reason = "LEAD_ONLY_NOT_EVIDENCE"
-                    else:
+                    rejection_reason = scope_rejected(classification)
+                    if rejection_reason is None:
                         entailment = await score_entailment(
                             fragment.exact_excerpt,
                             fragment.normalized_statement,
@@ -357,9 +356,59 @@ class ResearchPipelineMixin:
                         "contradiction": scored.contradiction,
                         "neutral": scored.neutral,
                         "ambiguous": scored.ambiguous,
+                        "band": scored.band.value,
                     }
                 )
         return scores
+
+    def _nli_resolves_without_generation(
+        self, raw: dict[str, Any], nli_scores: list[dict[str, Any]]
+    ) -> bool:
+        if self.decision_models is None or raw.get("relationships"):
+            return False
+        expected = {
+            f"{proposal['proposal_id']}:{field}"
+            for proposal in raw.get("proposals", [])
+            for field in proposal.get("fields", {})
+        }
+        scored = {item["assertion_id"]: item for item in nli_scores}
+        if expected != set(scored):
+            return False
+        return all(
+            item.get("band") in {DecisionBand.ACCEPT, DecisionBand.REJECT}
+            for item in nli_scores
+        )
+
+    def _audit_decisions_from_nli(
+        self, raw: dict[str, Any], nli_scores: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        by_id = {item["assertion_id"]: item for item in nli_scores}
+        decisions: list[dict[str, Any]] = []
+        for proposal in raw.get("proposals", []):
+            evidence = proposal.get("field_evidence", {})
+            for field in proposal.get("fields", {}):
+                assertion_id = f"{proposal['proposal_id']}:{field}"
+                score = by_id[assertion_id]
+                links = evidence.get(field, {})
+                supporting = tuple(links.get("supporting", ()))
+                rejected = score.get("band") == DecisionBand.REJECT
+                decisions.append(
+                    {
+                        "assertion_type": "FIELD",
+                        "assertion_id": assertion_id,
+                        "proposal_id": proposal["proposal_id"],
+                        "field_name": field,
+                        "verdict": "CONTRADICTED" if rejected else "ACCEPT",
+                        "reason_code": (
+                            "NLI_CONTRADICTION" if rejected else "NLI_ENTAILMENT"
+                        ),
+                        "evidence_fragment_ids": list(supporting),
+                        "policy_version": "audit.v1",
+                        "model_call_id": None,
+                        "manifest_id": None,
+                    }
+                )
+        return decisions
 
     def _evidence_items(self, fragment_ids: list[str]) -> tuple[EvidenceItem, ...]:
         with Session(self.engine) as session:
@@ -547,6 +596,14 @@ class ResearchPipelineMixin:
         }
         nli_scores = await self._audit_entailment_scores(raw, evidence_rows)
         audit_context["nli_scores"] = nli_scores
+        if self._nli_resolves_without_generation(raw, nli_scores):
+            return self._save(
+                lease,
+                audit={
+                    "decisions": self._audit_decisions_from_nli(raw, nli_scores),
+                    "nli_scores": nli_scores,
+                },
+            )
         output = await self._model_call(
             lease,
             task="research.audit",
@@ -592,8 +649,7 @@ class ResearchPipelineMixin:
         contradicted_ids = {
             item["assertion_id"]
             for item in nli_scores
-            if item.get("label") == "CONTRADICTION"
-            and float(item.get("contradiction", 0.0)) >= 0.55
+            if item.get("band") == DecisionBand.REJECT
         }
         for decision in decisions:
             if decision.get("assertion_id") in contradicted_ids:

@@ -15,6 +15,7 @@ from app.kernel.decisions.source_strategy import (
     SourceStrategyInputs,
     decide_source_strategy,
 )
+from app.kernel.ml.bands import DecisionBand
 from app.v2.acquisition import AcquisitionPolicy
 from app.v2.bootstrap import BUILTIN_POLICIES
 from app.v2.contracts import PlannerOutput
@@ -654,26 +655,41 @@ class ResearchWorkflow(ResearchPipelineMixin):
                     *[str(value) for value in question.get("queries", ())],
                 )
             )
-            ranked = await self.decision_models.reranker.rerank(
-                query,
-                tuple(
-                    RerankCandidate(
-                        str(item["id"]),
-                        " ".join(
-                            (
-                                str(item.get("title", "")),
-                                str(item.get("url", "")),
-                            )
-                        ),
-                    )
-                    for item in items
-                ),
+            candidates = tuple(
+                RerankCandidate(
+                    str(item["id"]),
+                    " ".join(
+                        (
+                            str(item.get("title", "")),
+                            str(item.get("url", "")),
+                        )
+                    ),
+                )
+                for item in items
             )
+            embedder = getattr(self.decision_models, "embedder", None)
+            pool = candidates
+            if embedder is not None:
+                recalled = set(await embedder.recall(query, candidates))
+                shortened = tuple(
+                    candidate
+                    for candidate in candidates
+                    if candidate.candidate_id in recalled
+                )
+                if shortened:
+                    pool = shortened
+            ranked = await self.decision_models.reranker.rerank(query, pool)
+            kept = {
+                item.candidate_id
+                for item in ranked
+                if item.band is not DecisionBand.REJECT
+            } or {item.candidate_id for item in ranked}
             order = {item.candidate_id: item.rank for item in ranked}
             ordered = sorted(
-                items, key=lambda item: (order.get(str(item["id"]), 10_000), item["url"])
+                (item for item in items if str(item["id"]) in kept),
+                key=lambda item: (order.get(str(item["id"]), 10_000), item["url"]),
             )
-            reranked.extend(ordered)
+            reranked.extend(ordered or items)
         return reranked
 
     async def _scout(self, lease) -> dict[str, Any]:

@@ -81,8 +81,9 @@ def select_wiki_pages(
             score = match_score(page, question)
             if rerank_scores is not None:
                 reranked = rerank_scores.get((page.page_id, question.question_id))
-                if reranked is not None:
-                    score = max(score, round(reranked * 1000))
+                if reranked is None:
+                    continue
+                score = max(score, round(reranked * 1000))
             if score:
                 matches.append(
                     (

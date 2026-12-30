@@ -32,6 +32,7 @@ from app.kernel.decisions.wiki_selection import (
     match_score,
     select_wiki_pages,
 )
+from app.kernel.ml.bands import DecisionBand
 from app.kernel.ml.types import RerankCandidate
 from app.v2.acquisition import AcquisitionPolicy, canonicalize_url
 from app.v2.models import WikiInventoryPage, WikiPageQueue, WikiProfile
@@ -472,37 +473,55 @@ class WikiResearchFoundation:
                 priority=int(question["priority"]),
                 source_budget=int(question["source_budget"]),
             )
-            recalled = []
-            for page in pages:
-                page_view = WikiPageView(
-                    page_id=page.id,
-                    canonical_url=page.canonical_url,
-                    title=page.title,
-                    aliases=tuple(page.aliases_json),
-                    section_terms=tuple(page.section_terms_json),
-                )
-                if match_score(page_view, view):
-                    recalled.append(
-                        RerankCandidate(
-                            page.id,
-                            " ".join(
-                                (
-                                    page.title,
-                                    *page.aliases_json,
-                                    *page.section_terms_json,
-                                    page.canonical_url,
-                                )
-                            ),
+            candidates = tuple(
+                RerankCandidate(
+                    page.id,
+                    " ".join(
+                        (
+                            page.title,
+                            *page.aliases_json,
+                            *page.section_terms_json,
+                            page.canonical_url,
                         )
+                    ),
+                )
+                for page in pages
+            )
+            if not candidates:
+                continue
+            query = " ".join((view.question, *view.queries))
+            recalled = candidates
+            embedder = getattr(self.decision_models, "embedder", None)
+            if embedder is not None:
+                recalled_ids = set(await embedder.recall(query, candidates))
+                shortened = tuple(
+                    candidate
+                    for candidate in candidates
+                    if candidate.candidate_id in recalled_ids
+                )
+                if shortened:
+                    recalled = shortened
+            else:
+                recalled = tuple(
+                    candidate
+                    for page, candidate in zip(pages, candidates, strict=True)
+                    if match_score(
+                        WikiPageView(
+                            page_id=page.id,
+                            canonical_url=page.canonical_url,
+                            title=page.title,
+                            aliases=tuple(page.aliases_json),
+                            section_terms=tuple(page.section_terms_json),
+                        ),
+                        view,
                     )
+                )
             if not recalled:
                 continue
-            ranked = await self.decision_models.reranker.rerank(
-                " ".join((view.question, *view.queries)),
-                tuple(recalled),
-            )
+            ranked = await self.decision_models.reranker.rerank(query, recalled)
             for item in ranked:
-                scores[(item.candidate_id, view.question_id)] = item.score
+                if item.band is not DecisionBand.REJECT:
+                    scores[(item.candidate_id, view.question_id)] = item.score
         return scores
 
     def select_and_enqueue(

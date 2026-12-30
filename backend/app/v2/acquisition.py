@@ -1136,7 +1136,10 @@ class AcquisitionService:
         if self.decision_models is not None:
             query = " ".join((*keywords, *exact_phrases, *section_hints))
             deterministic = await rerank_selected_passages(
-                deterministic, query, self.decision_models.reranker
+                deterministic,
+                query,
+                self.decision_models.reranker,
+                getattr(self.decision_models, "embedder", None),
             )
         debug_capture(
             stage="analytical_filter",

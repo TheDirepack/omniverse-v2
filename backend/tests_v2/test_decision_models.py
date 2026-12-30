@@ -52,6 +52,7 @@ def test_stub_reranker_classifier_and_entailment_are_deterministic() -> None:
         "The engine produces 40 MW of output.",
     )
     assert entailed.label == "ENTAILMENT"
+    assert entailed.band.value == "ACCEPT"
     contradicted_score = StubEntailment().score(
         "The engine does not produce 40 MW of output.",
         "The engine does produce 40 MW of output.",
@@ -60,16 +61,13 @@ def test_stub_reranker_classifier_and_entailment_are_deterministic() -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_adapter_uses_rerank_then_ollama_embed_fallback() -> None:
+async def test_local_adapter_uses_embeddings_only_for_recall() -> None:
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
         payload = json.loads(request.content.decode())
-        if request.url.path == "/v1/rerank":
-            assert payload["query"] == "old gate"
-            assert payload["documents"] == ["Old Gate history", "Cookbook"]
-            return httpx.Response(404, json={"error": "missing"})
+        assert request.url.path != "/v1/chat/completions"
         if request.url.path == "/v1/embeddings":
             return httpx.Response(404, json={"error": "missing"})
         assert request.url.path == "/api/embed"
@@ -92,16 +90,40 @@ async def test_local_adapter_uses_rerank_then_ollama_embed_fallback() -> None:
         runtime="ollama",
         embed_model="embed",
     )
-    ranked = await adapter.rerank(
+    recalled = await adapter.recall(
         "old gate",
         (
             RerankCandidate("gate", "Old Gate history"),
             RerankCandidate("cook", "Cookbook"),
         ),
+        top_k=1,
     )
     await client.aclose()
-    assert calls == ["/v1/rerank", "/v1/embeddings", "/api/embed"]
-    assert ranked[0].candidate_id == "gate"
+    assert calls == ["/v1/embeddings", "/api/embed"]
+    assert recalled == ("gate",)
+
+
+@pytest.mark.asyncio
+async def test_local_rerank_does_not_fall_back_to_embeddings() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(404, json={"error": "missing"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = LocalDecisionModelAdapter(
+        base_url="http://127.0.0.1:8000",
+        client=client,
+        runtime="vllm",
+    )
+    with pytest.raises(DecisionModelError):
+        await adapter.rerank(
+            "old gate",
+            (RerankCandidate("gate", "Old Gate history"),),
+        )
+    await client.aclose()
+    assert calls == ["/v1/rerank"]
 
 
 @pytest.mark.asyncio
@@ -135,13 +157,65 @@ async def test_local_adapter_accepts_vllm_rerank_payload() -> None:
             RerankCandidate("body", "The fusion engine produces 40 MW."),
         ),
     )
+    await client.aclose()
+    assert ranked[0].candidate_id == "body"
+    assert ranked[0].band.value == "ACCEPT"
+    assert ranked[1].band.value == "REJECT"
+
+
+@pytest.mark.asyncio
+async def test_local_adapter_classifies_and_scores_without_chat() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        payload = json.loads(request.content.decode())
+        assert request.url.path != "/v1/chat/completions"
+        if request.url.path == "/v1/classify":
+            labels = payload["labels"]
+            if labels == ["ENTAILMENT", "CONTRADICTION", "NEUTRAL"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "label": "ENTAILMENT",
+                                "probs": [0.86, 0.05, 0.09],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "label": "IN_SCOPE",
+                    "scores": {"IN_SCOPE": 0.91, "OUT_OF_SCOPE": 0.09},
+                },
+            )
+        return httpx.Response(404, json={"error": "missing"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = LocalDecisionModelAdapter(
+        base_url="http://127.0.0.1:8000",
+        client=client,
+        runtime="vllm",
+        classify_model="deberta-nli",
+        entailment_model="deberta-nli",
+    )
     classified = await adapter.classify(
         "The fusion engine produces 40 MW.",
         ("IN_SCOPE", "OUT_OF_SCOPE"),
     )
+    entailed = await adapter.score(
+        "The fusion engine produces 40 MW.",
+        "The fusion engine produces 40 MW.",
+    )
     await client.aclose()
-    assert ranked[0].candidate_id == "body"
-    assert classified.label in {"IN_SCOPE", "OUT_OF_SCOPE"}
+    assert classified.label == "IN_SCOPE"
+    assert classified.band.value == "ACCEPT"
+    assert entailed.label == "ENTAILMENT"
+    assert entailed.band.value == "ACCEPT"
+    assert calls == ["/v1/classify", "/v1/classify"]
 
 
 @pytest.mark.asyncio
@@ -158,6 +232,23 @@ async def test_hosted_adapter_posts_cohere_jina_rerank_and_classify() -> None:
                 json={"results": [{"index": 0, "relevance_score": 0.77}]},
             )
         if request.url.path == "/v1/classify":
+            labels = payload.get("labels", [])
+            if labels == ["ENTAILMENT", "CONTRADICTION", "NEUTRAL"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "classifications": [
+                            {
+                                "prediction": "ENTAILMENT",
+                                "scores": {
+                                    "ENTAILMENT": 0.81,
+                                    "CONTRADICTION": 0.07,
+                                    "NEUTRAL": 0.12,
+                                },
+                            }
+                        ]
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -169,15 +260,7 @@ async def test_hosted_adapter_posts_cohere_jina_rerank_and_classify() -> None:
                     ]
                 },
             )
-        return httpx.Response(
-            200,
-            json={
-                "label": "ENTAILMENT",
-                "entailment": 0.81,
-                "contradiction": 0.07,
-                "neutral": 0.12,
-            },
-        )
+        return httpx.Response(404, json={"error": "missing"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     adapter = HostedDecisionModelAdapter(
@@ -202,10 +285,11 @@ async def test_hosted_adapter_posts_cohere_jina_rerank_and_classify() -> None:
     assert ranked[0].score == 0.77
     assert classified.label == "IN_SCOPE"
     assert entailed.label == "ENTAILMENT"
+    assert entailed.band.value == "ACCEPT"
     assert [path for path, _payload in calls] == [
         "/v1/rerank",
         "/v1/classify",
-        "/v1/entailment",
+        "/v1/classify",
     ]
 
 
@@ -383,6 +467,7 @@ async def test_local_nli_uses_separate_model_and_abstains_on_failure() -> None:
         result = await models.entailment.score("The engine runs.", "The engine runs.")
     assert result.ambiguous
     assert result.entailment == 0.0
-    assert len(calls) == 1
-    assert calls[0][0] == "/v1/entailment"
+    assert calls
+    assert all(path != "/v1/chat/completions" for path, _payload in calls)
+    assert calls[0][0] == "/v1/classify"
     assert calls[0][1]["model"] == "dedicated-nli"

@@ -1,8 +1,10 @@
-"""ML decision-model ports: rerankers, classifiers, and entailment scorers."""
+"""ML decision-model ports: embeddings, rerankers, classifiers, and NLI scorers."""
 
+from app.kernel.ml.bands import DecisionBand
 from app.kernel.ml.ports import (
     ClassifierPort,
     DecisionModelPorts,
+    EmbedderPort,
     EntailmentPort,
     RerankerPort,
     SyncDecisionModelPorts,
@@ -18,7 +20,9 @@ from app.kernel.ml.types import (
 __all__ = [
     "Classification",
     "ClassifierPort",
+    "DecisionBand",
     "DecisionModelPorts",
+    "EmbedderPort",
     "EntailmentPort",
     "EntailmentScore",
     "RerankCandidate",

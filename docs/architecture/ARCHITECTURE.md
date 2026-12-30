@@ -6,13 +6,15 @@ The deployed application is still `backend/app/v2/`. The foundation in
 collapsed into one name:
 
 1. **Deterministic policy and invariants** — hard rules and validators.
-2. **ML decision models** — discriminative rerankers, classifiers, and NLI /
-   entailment scorers.
+2. **ML decision models** — bi-encoder recall, cross-encoder rerankers,
+   encoder classifiers, and NLI / hallucination verifiers.
 3. **Autoregressive LLMs** — generative planning, extraction, synthesis, and
-   ambiguous adjudication.
+   escalate-band adjudication.
 
-"Decision model" in this overhaul means the second class: fast scored ML
-models, not Python policy functions and not chat LLMs.
+"Decision model" in this overhaul means the second class: single forward-pass
+discriminative models that return calibrated scores. It does not mean Python
+`if/else` policy, and it does not mean an autoregressive chat model prompted
+to emit JSON or YES/NO.
 
 ## Distilled goals
 
@@ -86,13 +88,13 @@ Adapters: acquisition, local or hosted ML servers, providers, SQLite, logs
 | Stage | Deterministic policy and invariants | ML decision models | Autoregressive LLMs |
 |---|---|---|---|
 | URL acquisition | SSRF, DNS, URL parsing, credentials, redirects in `v2/acquisition.py` | — | — |
-| Wiki page selection | Token-overlap recall, source budget, queue writes | Rerank recalled pages against the question | — |
-| Open-search leads | Persist leads and ranks | Rerank title/URL against the question | — |
-| Passage selection | HTML/text split, locator provenance, heading expansion | Rerank passages; prefer body text over headers/infoboxes | MiniCPM readability only, never evidence |
+| Wiki page selection | Source budget and queue writes | Bi-encoder recall, then cross-encoder rerank | — |
+| Open-search leads | Persist leads and ranks | Bi-encoder recall, then cross-encoder rerank | — |
+| Passage selection | HTML/text split, locator provenance, heading expansion | Bi-encoder recall, then cross-encoder rerank; prefer body text | MiniCPM readability only, never evidence |
 | Planning | Persist the plan | — | Decompose the brief into questions and gap queries |
-| Extraction | Exact excerpt substring, locator, revision, continuity equality | Scope/relevance classification; claim-vs-excerpt NLI | Structured claim extraction from messy prose |
-| Synthesis | Evidence routing by recorded scope fields | Drop non-entailed or out-of-scope fragments before synthesis | Turn accepted evidence into structured canon proposals |
-| Audit | Aggregate field verdicts; promotion source policy | Entailment/contradiction scores attached to each field | Adjudicate only ambiguous or conflicting NLI/policy scores |
+| Extraction | Exact excerpt substring, locator, revision, continuity equality | Scope classifier and claim-vs-excerpt NLI with accept/reject/escalate bands | Structured claim extraction from messy prose |
+| Synthesis | Evidence routing by recorded scope fields | Drop reject-band out-of-scope or contradicted fragments | Turn accepted evidence into structured canon proposals |
+| Audit | Aggregate field verdicts; promotion source policy | High-confidence NLI accept/reject resolves in one forward pass | Adjudicate only escalate-band or conflicting scores |
 | Promotion / completion / gaps | `decide_promotion`, `decide_source_policy`, `decide_completion`, `decide_gap_loop` | — | Cannot mark a run complete |
 | Runtime plumbing | Leases, retries, legal transitions, SQLite, credentials | — | Provider calls only through routing adapters |
 
@@ -126,18 +128,34 @@ These live in `backend/app/kernel/decisions/` and are **not** ML decision models
 
 `backend/app/kernel/ml/` defines:
 
-- `RerankerPort.rerank(query, candidates) -> scores`
-- `ClassifierPort.classify(text, labels, context) -> label`
+- `EmbedderPort.recall(query, candidates) -> candidate ids` for bi-encoder first-stage recall
+- `RerankerPort.rerank(query, candidates) -> calibrated relevance scores`
+- `ClassifierPort.classify(text, labels, context) -> class probabilities`
 - `EntailmentPort.score(premise, hypothesis) -> entailment / contradiction / neutral`
+
+Each score carries an accept, reject, or escalate band. High-confidence
+accept/reject resolves in one forward pass. Escalate-band cases go to an
+autoregressive LLM.
 
 V2 adapters in `backend/app/v2/decision_models.py`:
 
-- **Local:** Ollama / llama.cpp / vLLM. Tries `/v1/rerank`, then `/v1/embeddings`,
-  then Ollama `/api/embed`. Classification and NLI use `/v1/classify` and
-  `/v1/entailment` when present, otherwise rerank label hypotheses.
-- **Hosted:** Cohere/Jina-compatible `/v1/rerank`, `/v1/classify`, and
-  `/v1/entailment`.
-- **Stub:** offline lexical stand-in so `./test.sh` never needs a model server.
+- **Cross-encoder rerank:** BGE-Reranker-v2-M3, Qwen3-Reranker, Jina Reranker,
+  or Cohere Rerank through vLLM/llama.cpp or hosted `/v1/rerank`. Joint
+  `(query, document)` scoring. Embeddings are never a rerank substitute.
+- **Encoder classify / NLI:** DeBERTa-v3-NLI, ModernBERT-NLI, or HHEM-style
+  verifiers through `/v1/classify` or `/v1/score` (and the unversioned
+  `/classify` `/score` paths some local servers expose). Responses must be
+  calibrated class probabilities or a pair consistency score.
+- **Bi-encoder embeddings:** BGE-M3, Nomic, or Qwen3-Embedding through
+  `/v1/embeddings` or Ollama `/api/embed`, used only to shortlist candidates
+  before cross-encoder rerank.
+- **Stub:** offline test double so `./test.sh` never needs a model server.
+  It is not a production decision model.
+
+Anti-pattern: do not wrap an autoregressive chat-completion prompt
+("respond with JSON score 0-1" or YES/NO) and call it a decision model.
+Chat models stay on planning, extraction, synthesis, and escalate-band
+adjudication.
 
 Configuration:
 
@@ -152,8 +170,9 @@ Configuration:
 | `OMNIVERSE_V2_DECISION_MODEL_CLASSIFY_MODEL` | `classify` | classifier model |
 | `OMNIVERSE_V2_DECISION_MODEL_ENTAILMENT_MODEL` | `nli` | hosted NLI model |
 
-If a live adapter fails, the runtime falls back to the stub so ranking degrades
-to lexical scores instead of aborting the run.
+If a live NLI call fails, the adapter abstains with a neutral escalate-band
+score. Ranking and classification failures are not replaced with lexical
+stub scores or chat-completion prompts.
 
 ### What each class cannot do
 
@@ -177,7 +196,7 @@ Autoregressive LLMs do not:
 ```text
 backend/app/kernel/
   decisions/          # deterministic domain policy rules
-  ml/                 # rerank / classify / entailment ports and stub
+  ml/                 # embed / rerank / classify / NLI ports and test doubles
   research/           # in-memory research loop and ports
 backend/app/v2/
   decision_models.py  # local, hosted, and fallback HTTP adapters
@@ -197,10 +216,11 @@ PYTHONPATH=backend backend/.venv/bin/python -m app.kernel
 ## What this pass implements
 
 - Deterministic policy rules remain in the kernel and are named as such.
-- ML decision-model ports, a local adapter, a hosted adapter, and an offline stub.
-- Wiki page rerank, lead rerank, and passage rerank in the V2 pipeline.
-- Scope classification and claim-vs-excerpt NLI in extraction, synthesis, and audit.
-- The research kernel uses the same stub ports for rerank, classification, and NLI.
+- ML decision-model ports for bi-encoder recall, cross-encoder rerank, encoder classification, and NLI.
+- Local and hosted adapters that call `/v1/rerank`, `/v1/classify`, `/v1/score`, and embedding APIs.
+- Accept / reject / escalate bands so high-confidence scores skip generation.
+- Wiki, lead, and passage recall-then-rerank in the V2 pipeline.
+- The research kernel uses the same ports for recall, rerank, classification, and NLI.
 - Architecture record, adapter-contract tests, and kernel/pipeline tests.
 
 ## Live COMPLETE blockers
@@ -237,6 +257,8 @@ passage and lead rerank, but live COMPLETE still needs:
 
 - Multi-user auth, distributed workers, or a JavaScript frontend.
 - Letting a generative model mark research complete.
+- Wrapping chat-completion JSON or YES/NO prompts as decision models.
+- Using bi-encoder cosine, lexical overlap, or label-string rerank as a substitute for cross-encoder rerank or encoder NLI.
 - Treating wiki snippets, MiniCPM rewrites, or search leads as evidence.
 - Putting SSRF, DNS, retries, leases, or IO into policy rules or ML scorers.
 - Starting tiering or theory before research completion is reliable.

@@ -1,0 +1,469 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.kernel.decisions.audit import AuditAggregationInputs, decide_audit_aggregation
+from app.kernel.decisions.completion import CompletionInputs, decide_completion
+from app.kernel.decisions.evidence import (
+    EvidenceEligibilityInputs,
+    EvidenceRecord,
+    ResearchScopeView,
+    decide_evidence_eligibility,
+)
+from app.kernel.decisions.gap_loop import GapLoopInputs, decide_gap_loop
+from app.kernel.decisions.promotion import (
+    PromotionInputs,
+    SourcePolicy,
+    SourceRef,
+    decide_promotion,
+    decide_source_policy,
+)
+from app.kernel.decisions.run_transition import legal_transition
+from app.kernel.decisions.source_strategy import (
+    SourceStrategyInputs,
+    decide_source_strategy,
+)
+from app.v2.routing import route_skip_reason
+
+
+def _scope() -> ResearchScopeView:
+    return ResearchScopeView(
+        world_id="w1",
+        subject_ids=("subject",),
+        continuity="prime",
+        era_or_timepoint="era-1",
+        conditions=("prototype",),
+        branch_id="main",
+    )
+
+
+def _evidence(**overrides: object) -> EvidenceRecord:
+    payload = {
+        "evidence_id": "e1",
+        "support_role": "SUPPORTS",
+        "world_id": "w1",
+        "subject_ids": ("subject",),
+        "continuity": "prime",
+        "era_or_timepoint": "era-1",
+        "branch_id": "main",
+        "conditions": ("prototype",),
+    }
+    payload.update(overrides)
+    return EvidenceRecord(**payload)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_run_transition_rejects_terminal_and_illegal_moves() -> None:
+    assert legal_transition("PENDING", "RUNNING")
+    assert legal_transition("RUNNING", "SUCCEEDED")
+    assert not legal_transition("SUCCEEDED", "RUNNING")
+    assert not legal_transition("PENDING", "SUCCEEDED")
+
+
+@pytest.mark.unit
+def test_evidence_eligibility_requires_scope_and_support_role() -> None:
+    eligible = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": _evidence()},
+        )
+    )
+    assert eligible.allowed
+    contradicted = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": _evidence(support_role="CONTRADICTS")},
+        )
+    )
+    assert "INELIGIBLE_SUPPORT_ROLE" in contradicted.reasons
+    wrong_scope = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": _evidence(continuity="alternate")},
+        )
+    )
+    assert "CONTINUITY_OUT_OF_SCOPE" in wrong_scope.reasons
+
+
+@pytest.mark.unit
+def test_qualifier_support_requires_preserved_limitation_field() -> None:
+    record = _evidence(support_role="QUALIFIES")
+    accepted = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": record},
+            field_name="qualifier",
+            field_value="prototype",
+        )
+    )
+    assert accepted.allowed
+    rejected = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=_scope(),
+            supporting_ids=("e1",),
+            contradicting_ids=(),
+            evidence={"e1": record},
+            field_name="effect",
+            field_value="bends spacetime",
+        )
+    )
+    assert "QUALIFIER_MUST_PRESERVE_LIMITATION" in rejected.reasons
+
+
+@pytest.mark.unit
+def test_source_policy_and_promotion_require_independent_high_impact_support() -> None:
+    rejected = decide_source_policy(
+        (
+            SourceRef("s1", "PRIMARY", "same"),
+            SourceRef("s2", "SECONDARY", "same"),
+        ),
+        high_impact=True,
+    )
+    assert not rejected.allowed
+    empty_sources = decide_source_policy((), high_impact=False)
+    assert not empty_sources.allowed
+    assert "NO_SUPPORTING_SOURCES" in empty_sources.reasons
+    promotion = decide_promotion(
+        PromotionInputs(
+            field_name="output",
+            field_value="40 MW",
+            audit_verdict="ACCEPT",
+            contradicting_ids=(),
+            evidence=EvidenceEligibilityInputs(
+                scope=_scope(),
+                supporting_ids=("e1",),
+                contradicting_ids=(),
+                evidence={"e1": _evidence()},
+                field_name="output",
+                field_value="40 MW",
+            ),
+            sources=(SourceRef("s1", "PRIMARY", "one"),),
+            high_impact=True,
+        )
+    )
+    assert not promotion.allowed
+    assert "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in promotion.reasons
+
+
+@pytest.mark.unit
+def test_completion_requires_resolved_questions_and_provenance() -> None:
+    complete = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset({"q1", "q2"}),
+            resolved_question_ids=frozenset({"q1", "q2"}),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+            accepted_or_reused_canon=True,
+        )
+    )
+    assert complete.outcome == "COMPLETE"
+    partial = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset({"q1", "q2"}),
+            resolved_question_ids=frozenset({"q1"}),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+            accepted_or_reused_canon=True,
+        )
+    )
+    assert partial.outcome == "PARTIAL"
+    assert partial.reasons == ("PLANNED_QUESTIONS_UNRESOLVED",)
+    empty = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset(),
+            resolved_question_ids=frozenset(),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+        )
+    )
+    assert empty.outcome == "PARTIAL"
+    assert "NO_ACCEPTED_CANON" in empty.reasons
+
+
+@pytest.mark.unit
+def test_audit_aggregation_uses_worst_field_verdict() -> None:
+    accepted = decide_audit_aggregation(
+        AuditAggregationInputs(
+            field_verdicts=("ACCEPT", "ACCEPT"), required_field_count=2
+        )
+    )
+    assert accepted.outcome == "ACCEPT"
+    contradicted = decide_audit_aggregation(
+        AuditAggregationInputs(
+            field_verdicts=("ACCEPT", "CONTRADICTED"), required_field_count=2
+        )
+    )
+    assert contradicted.outcome == "CONTRADICTED"
+    missing = decide_audit_aggregation(
+        AuditAggregationInputs(field_verdicts=("ACCEPT",), required_field_count=2)
+    )
+    assert missing.reasons == ("MISSING_FIELD_VERDICTS",)
+
+
+@pytest.mark.unit
+def test_source_strategy_prefers_wiki_and_can_block_external_recovery() -> None:
+    pending = decide_source_strategy(
+        SourceStrategyInputs(
+            wiki_qualified=True,
+            pending_wiki_pages=2,
+            wiki_discovery_attempted=True,
+            external_recovery_allowed=True,
+        )
+    )
+    assert pending.outcome == "USE_WIKI_INVENTORY"
+    discover = decide_source_strategy(
+        SourceStrategyInputs(
+            wiki_qualified=False,
+            pending_wiki_pages=0,
+            wiki_discovery_attempted=False,
+            external_recovery_allowed=True,
+        )
+    )
+    assert discover.outcome == "DISCOVER_WIKI"
+    blocked = decide_source_strategy(
+        SourceStrategyInputs(
+            wiki_qualified=True,
+            pending_wiki_pages=0,
+            wiki_discovery_attempted=True,
+            external_recovery_allowed=False,
+        )
+    )
+    assert blocked.outcome == "STOP_WIKI_ONLY"
+
+
+@pytest.mark.unit
+def test_route_candidate_skips_capability_window_and_cooldown_failures() -> None:
+    now = datetime.now(timezone.utc)
+    eligible = route_skip_reason(
+        supports_tools=True,
+        supports_structured=True,
+        supports_text=True,
+        context_window=40_000,
+        provider_kind="OPENAI",
+        output_tokens=1_000,
+        require_tools=False,
+        require_structured=True,
+        require_text=True,
+        input_tokens=8_000,
+        cooldown_until=None,
+        now=now,
+        adapter_available=True,
+        structured_output_invalid=False,
+        credential_count=1,
+    )
+    assert eligible is None
+    cooled = route_skip_reason(
+        supports_tools=True,
+        supports_structured=True,
+        supports_text=True,
+        context_window=40_000,
+        provider_kind="OPENAI",
+        output_tokens=1_000,
+        require_tools=False,
+        require_structured=True,
+        require_text=True,
+        input_tokens=8_000,
+        cooldown_until=now + timedelta(minutes=5),
+        now=now,
+        adapter_available=True,
+        structured_output_invalid=False,
+        credential_count=1,
+    )
+    assert cooled == "CANDIDATE_COOLDOWN"
+    too_small = route_skip_reason(
+        supports_tools=True,
+        supports_structured=True,
+        supports_text=True,
+        context_window=4_000,
+        provider_kind="OPENAI",
+        output_tokens=1_000,
+        require_tools=False,
+        require_structured=True,
+        require_text=True,
+        input_tokens=8_000,
+        cooldown_until=None,
+        now=now,
+        adapter_available=True,
+        structured_output_invalid=False,
+        credential_count=1,
+    )
+    assert too_small == "CONTEXT_WINDOW"
+
+
+@pytest.mark.unit
+def test_gap_loop_continues_only_while_actionable_and_under_limit() -> None:
+    cont = decide_gap_loop(
+        GapLoopInputs(
+            outcome="PARTIAL",
+            unresolved_question_ids=frozenset({"q2"}),
+            rejected_at_verify=False,
+            loop_count=0,
+            max_gap_loops=1,
+        )
+    )
+    assert cont.outcome == "CONTINUE"
+    limited = decide_gap_loop(
+        GapLoopInputs(
+            outcome="PARTIAL",
+            unresolved_question_ids=frozenset({"q2"}),
+            rejected_at_verify=False,
+            loop_count=1,
+            max_gap_loops=1,
+        )
+    )
+    assert limited.outcome == "RECORD_UNKNOWNS"
+
+
+@pytest.mark.unit
+def test_domain_models_place_evidence_and_wiki_pages() -> None:
+    from app.kernel.decisions.evidence import (
+        EvidenceRoutingInputs,
+        decide_evidence_routing,
+    )
+    from app.kernel.decisions.wiki_selection import (
+        WikiPageView,
+        WikiQuestionView,
+        WikiSelectionInputs,
+        match_score,
+        select_wiki_pages,
+    )
+
+    evidence = decide_evidence_routing(
+        EvidenceRoutingInputs(
+            scope=_scope(),
+            evidence=(
+                _evidence(evidence_id="support"),
+                _evidence(evidence_id="conflict", support_role="CONTRADICTS"),
+                _evidence(evidence_id="wrong", continuity="alternate"),
+            ),
+        )
+    )
+    destinations = {item.subject_id: item.destination for item in evidence}
+    assert destinations == {
+        "support": "SUPPORT",
+        "conflict": "CONTRADICT",
+        "wrong": "REJECT",
+    }
+
+    accepted = decide_promotion(
+        PromotionInputs(
+            field_name="output",
+            field_value="40 MW",
+            audit_verdict="ACCEPT",
+            contradicting_ids=(),
+            evidence=EvidenceEligibilityInputs(
+                scope=_scope(),
+                supporting_ids=("e1",),
+                contradicting_ids=(),
+                evidence={"e1": _evidence()},
+                field_name="output",
+                field_value="40 MW",
+            ),
+            sources=(
+                SourceRef("s1", "PRIMARY", "one"),
+                SourceRef("s2", "OFFICIAL", "two"),
+            ),
+            high_impact=True,
+            subject_id="prop:output",
+        )
+    )
+    rejected = decide_promotion(
+        PromotionInputs(
+            field_name="output",
+            field_value="40 MW",
+            audit_verdict="REJECT",
+            contradicting_ids=(),
+            evidence=EvidenceEligibilityInputs(
+                scope=_scope(),
+                supporting_ids=("e1",),
+                contradicting_ids=(),
+                evidence={"e1": _evidence()},
+                field_name="output",
+                field_value="40 MW",
+            ),
+            sources=(SourceRef("s1", "PRIMARY", "one"),),
+            high_impact=False,
+            subject_id="prop:rejected",
+        )
+    )
+    assert accepted.destination == "CANON"
+    assert rejected.destination == "REJECT"
+
+    ranked = decide_source_policy(
+        (SourceRef("s1", "INDEX", "one"),),
+        high_impact=False,
+        policy=SourcePolicy(source_ranks=("PRIMARY", "INDEX", "LEAD")),
+    )
+    assert ranked.allowed
+    lead = decide_source_policy(
+        (SourceRef("s1", "LEAD", "one"),),
+        high_impact=False,
+        policy=SourcePolicy(source_ranks=("PRIMARY", "INDEX", "LEAD")),
+    )
+    assert not lead.allowed
+
+    war = match_score(
+        WikiPageView("p-war", "https://wiki.test/War", "War", (), ()),
+        WikiQuestionView("q", "hardware warranty", ("hardware warranty",), 1, 1),
+    )
+    ash = match_score(
+        WikiPageView("p-ash", "https://wiki.test/Ash", "Ash", (), ()),
+        WikiQuestionView("q", "flash point", ("flash point",), 1, 1),
+    )
+    ion = match_score(
+        WikiPageView("p-ion", "https://wiki.test/Ion", "Ion", (), ()),
+        WikiQuestionView("q", "fusion engine", ("fusion engine",), 1, 1),
+    )
+    man = match_score(
+        WikiPageView("p-man", "https://wiki.test/Man", "Man", (), ()),
+        WikiQuestionView("q", "Mandalore", ("Mandalore",), 1, 1),
+    )
+    assert war == ash == ion == man == 0
+
+    wiki = select_wiki_pages(
+        WikiSelectionInputs(
+            pages=(
+                WikiPageView(
+                    "p1",
+                    "https://wiki.test/Old_Gate",
+                    "Old Gate",
+                    ("Old Gate",),
+                    ("history",),
+                ),
+                WikiPageView(
+                    "p2",
+                    "https://wiki.test/Unrelated",
+                    "Cookbook",
+                    ("Cookbook",),
+                    ("recipes",),
+                ),
+            ),
+            questions=(
+                WikiQuestionView(
+                    "q-gate",
+                    "What is the old gate?",
+                    ("old gate",),
+                    1,
+                    1,
+                ),
+            ),
+        )
+    )
+    assert tuple(item.page_id for item in wiki) == ("p1",)
+    assert wiki[0].question_ids == ("q-gate",)

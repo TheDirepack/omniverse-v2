@@ -6,6 +6,7 @@
 
 ### Current V2
 
+- [Architecture overhaul](architecture/ARCHITECTURE.md) — distilled goals, diagnosis, decision-model foundation, and roadmap
 - [V2 reconstruction guide](RECONSTRUCTION_GUIDE/README.md) — implementation-level architecture, workflow, data model, interfaces, and rebuild order
 - [V2 codemaps](CODEMAPS_V2/INDEX.md) — canonical source-backed runtime map
 - [Architecture](CODEMAPS_V2/ARCHITECTURE.md) — facade, factory, boundaries, and deferred scope

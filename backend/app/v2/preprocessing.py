@@ -376,13 +376,12 @@ def preprocess_document(
         for passage in passages:
             text = passage.text.casefold()
             heading = sections[passage.section_index].heading
-            if (
+            heading_match = (
                 passage.kind in {"title", "heading"}
                 and heading
                 and any(hint in heading.casefold() for hint in normalized_sections)
-            ):
-                score = 0
-            elif any(phrase in text for phrase in normalized_phrases):
+            )
+            if any(phrase in text for phrase in normalized_phrases):
                 score = 1
             elif normalized_keywords and all(
                 word in text for word in normalized_keywords
@@ -390,17 +389,45 @@ def preprocess_document(
                 score = 2
             elif any(word in text for word in normalized_keywords):
                 score = 3
+            elif heading_match:
+                score = 5
             else:
                 continue
+            if passage.kind in {"title", "heading"}:
+                score += 10
             scored.append((score, passage.passage_index))
-        for score, index in sorted(scored):
+        body_matches = [
+            (score, index)
+            for score, index in scored
+            if passages[index].kind not in {"title", "heading"}
+        ]
+        heading_only = not body_matches
+        ordered = sorted(body_matches or scored)
+        for score, index in ordered:
             matched_section = passages[index].section_index
-            for candidate in range(
-                max(0, index - adjacent_passages),
-                min(len(passages), index + adjacent_passages + 1),
-            ):
-                if passages[candidate].section_index != matched_section:
-                    continue
+            if heading_only:
+                neighbors = [
+                    candidate
+                    for candidate, passage in enumerate(passages)
+                    if passage.section_index == matched_section
+                ]
+            else:
+                neighbors = [
+                    candidate
+                    for candidate in range(
+                        max(0, index - adjacent_passages),
+                        min(len(passages), index + adjacent_passages + 1),
+                    )
+                    if passages[candidate].section_index == matched_section
+                ]
+            neighbors.sort(
+                key=lambda candidate: (
+                    passages[candidate].kind in {"title", "heading"},
+                    abs(candidate - index),
+                    candidate,
+                )
+            )
+            for candidate in neighbors:
                 if len(selected) >= max_selected_passages and candidate not in selected:
                     continue
                 selected[candidate] = min(score, selected.get(candidate, score))
@@ -408,9 +435,16 @@ def preprocess_document(
             TargetingStatus.MATCHED if selected else TargetingStatus.NO_RELEVANT_PASSAGE
         )
     else:
-        selected = {
-            passage.passage_index: 4 for passage in passages[:max_selected_passages]
-        }
+        if len(passages) <= max_selected_passages:
+            chosen = passages
+        else:
+            body_passages = [
+                passage
+                for passage in passages
+                if passage.kind not in {"title", "heading"}
+            ]
+            chosen = (body_passages or passages)[:max_selected_passages]
+        selected = {passage.passage_index: 4 for passage in chosen}
         targeting_status = TargetingStatus.BROAD
     selected_passages = tuple(
         DocumentPassage(

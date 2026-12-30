@@ -6,6 +6,18 @@ import pytest
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from app.kernel.decisions.completion import (
+    CompletionInputs,
+    decide_completion,
+    resolve_question_ids,
+)
+from app.kernel.decisions.evidence import (
+    EvidenceEligibilityInputs,
+    EvidenceRecord,
+    ResearchScopeView,
+    decide_evidence_eligibility,
+)
+from app.kernel.decisions.promotion import SourceRef, decide_source_policy
 from app.v2.bootstrap import BUILTIN_POLICIES, activate_builtin_policies
 from app.v2.contracts import (
     AuditDecision,
@@ -32,14 +44,8 @@ from app.v2.models import (
 )
 from app.v2.projections import ResearchQueryService
 from app.v2.research_runs import ResearchRunKernel
-from app.v2.workflow import (
-    CompletionInputs,
-    EvidenceEligibilityError,
-    evaluate_completion,
+from app.v2.workflow_support import (
     independent_support_count,
-    resolve_question_ids,
-    validate_evidence_eligibility,
-    validate_promotion_source_policy,
     validate_relationship_graph,
 )
 
@@ -104,54 +110,93 @@ def test_evidence_policy_rejects_contradiction_as_support_and_wrong_scope() -> N
             "conditions": ["prototype"],
         },
     }
-    validate_evidence_eligibility(target, ("supports",), (), evidence)
-    with pytest.raises(EvidenceEligibilityError, match="eligible support"):
-        validate_evidence_eligibility(target, ("contradicts",), (), evidence)
+    def eligible(supporting, contradicting=(), records=evidence):
+        return decide_evidence_eligibility(
+            EvidenceEligibilityInputs(
+                scope=ResearchScopeView(
+                    world_id=target.world_id,
+                    subject_ids=tuple(target.subject_ids),
+                    continuity=target.continuity,
+                    era_or_timepoint=target.era_or_timepoint,
+                    conditions=tuple(target.conditions),
+                    branch_id=target.branch_id,
+                ),
+                supporting_ids=supporting,
+                contradicting_ids=contradicting,
+                evidence={
+                    key: EvidenceRecord(
+                        evidence_id=key,
+                        support_role=str(item["support_role"]),
+                        world_id=str(item["world_id"]),
+                        subject_ids=tuple(item["subject_ids"]),
+                        continuity=str(item["continuity"]),
+                        era_or_timepoint=str(item["era_or_timepoint"]),
+                        branch_id=item.get("branch_id"),
+                        conditions=tuple(item.get("conditions", ())),
+                    )
+                    for key, item in records.items()
+                },
+            )
+        )
+
+    assert eligible(("supports",)).allowed
+    rejected = eligible(("contradicts",))
+    assert not rejected.allowed
     evidence["supports"]["continuity"] = "alternate"
-    with pytest.raises(EvidenceEligibilityError, match="continuity"):
-        validate_evidence_eligibility(target, ("supports",), (), evidence)
-    with pytest.raises(EvidenceEligibilityError, match="unknown"):
-        validate_evidence_eligibility(target, ("missing",), (), evidence)
+    assert "CONTINUITY_OUT_OF_SCOPE" in eligible(("supports",)).reasons
+    assert "UNKNOWN_EVIDENCE" in eligible(("missing",)).reasons
     evidence["supports"]["continuity"] = "prime"
     evidence["supports"]["branch_id"] = "alternate"
-    with pytest.raises(EvidenceEligibilityError, match="branch"):
-        validate_evidence_eligibility(target, ("supports",), (), evidence)
+    assert "BRANCH_OUT_OF_SCOPE" in eligible(("supports",)).reasons
     evidence["supports"]["branch_id"] = "main"
     evidence["supports"]["conditions"] = ["production"]
-    with pytest.raises(EvidenceEligibilityError, match="conditions"):
-        validate_evidence_eligibility(target, ("supports",), (), evidence)
+    assert "CONDITIONS_OUT_OF_SCOPE" in eligible(("supports",)).reasons
 
 
 @pytest.mark.unit
 def test_qualifies_is_support_only_when_policy_preserves_limitation() -> None:
-    evidence = {
-        "qualified": {
-            "support_role": "QUALIFIES",
-            "world_id": "w1",
-            "subject_ids": ["subject"],
-            "continuity": "prime",
-            "era_or_timepoint": "era-1",
-            "branch_id": "main",
-            "conditions": ["prototype"],
-        }
+    target = scope()
+    records = {
+        "qualified": EvidenceRecord(
+            evidence_id="qualified",
+            support_role="QUALIFIES",
+            world_id="w1",
+            subject_ids=("subject",),
+            continuity="prime",
+            era_or_timepoint="era-1",
+            branch_id="main",
+            conditions=("prototype",),
+        )
     }
-    validate_evidence_eligibility(
-        scope(),
-        ("qualified",),
-        (),
-        evidence,
-        field_name="qualifier",
-        field_value="prototype",
+    scope_view = ResearchScopeView(
+        world_id=target.world_id,
+        subject_ids=tuple(target.subject_ids),
+        continuity=target.continuity,
+        era_or_timepoint=target.era_or_timepoint,
+        conditions=tuple(target.conditions),
+        branch_id=target.branch_id,
     )
-    with pytest.raises(EvidenceEligibilityError, match="qualifier"):
-        validate_evidence_eligibility(
-            scope(),
-            ("qualified",),
-            (),
-            evidence,
+    assert decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=scope_view,
+            supporting_ids=("qualified",),
+            contradicting_ids=(),
+            evidence=records,
+            field_name="qualifier",
+            field_value="prototype",
+        )
+    ).allowed
+    rejected = decide_evidence_eligibility(
+        EvidenceEligibilityInputs(
+            scope=scope_view,
+            supporting_ids=("qualified",),
+            contradicting_ids=(),
+            evidence=records,
             field_name="effect",
             field_value="bends spacetime",
         )
+    )
+    assert "QUALIFIER_MUST_PRESERVE_LIMITATION" in rejected.reasons
 
 
 @pytest.mark.integration
@@ -309,9 +354,10 @@ def test_completion_requires_each_planned_question_and_exact_provenance() -> Non
         unresolved_invalidating_conflicts=0,
         unresolved_audit_decisions=0,
         duplicate_promotions=0,
+        accepted_or_reused_canon=True,
     )
-    assert evaluate_completion(complete).outcome.value == "COMPLETE"
-    partial = evaluate_completion(
+    assert decide_completion(complete).outcome == "COMPLETE"
+    partial = decide_completion(
         CompletionInputs(
             planned_question_ids=complete.planned_question_ids,
             resolved_question_ids=frozenset({"q1"}),
@@ -319,10 +365,23 @@ def test_completion_requires_each_planned_question_and_exact_provenance() -> Non
             unresolved_invalidating_conflicts=0,
             unresolved_audit_decisions=0,
             duplicate_promotions=0,
+            accepted_or_reused_canon=True,
         )
     )
-    assert partial.outcome.value == "PARTIAL"
+    assert partial.outcome == "PARTIAL"
     assert partial.reasons == ("PLANNED_QUESTIONS_UNRESOLVED",)
+    empty = decide_completion(
+        CompletionInputs(
+            planned_question_ids=frozenset(),
+            resolved_question_ids=frozenset(),
+            provenance_rate=1.0,
+            unresolved_invalidating_conflicts=0,
+            unresolved_audit_decisions=0,
+            duplicate_promotions=0,
+        )
+    )
+    assert empty.outcome == "PARTIAL"
+    assert "NO_ACCEPTED_CANON" in empty.reasons
 
 
 @pytest.mark.integration
@@ -436,25 +495,27 @@ def test_source_metadata_and_mirror_lineage_are_reproducible(engine: Engine) -> 
 
 @pytest.mark.unit
 def test_source_policy_rejects_unknown_and_requires_independent_support() -> None:
-    with pytest.raises(EvidenceEligibilityError, match="ineligible source"):
-        validate_promotion_source_policy(
-            ({"source_class": "UNKNOWN", "lineage_id": "a"},), high_impact=False
-        )
-    with pytest.raises(EvidenceEligibilityError, match="independent"):
-        validate_promotion_source_policy(
-            (
-                {"source_class": "PRIMARY", "lineage_id": "same"},
-                {"source_class": "SECONDARY", "lineage_id": "same"},
-            ),
-            high_impact=True,
-        )
-    validate_promotion_source_policy(
+    unknown = decide_source_policy(
+        (SourceRef("s-unknown", "UNKNOWN", "a"),),
+        high_impact=False,
+    )
+    assert "INELIGIBLE_SOURCE_CLASS" in unknown.reasons
+    dependent = decide_source_policy(
         (
-            {"source_class": "PRIMARY", "lineage_id": "one"},
-            {"source_class": "SECONDARY", "lineage_id": "two"},
+            SourceRef("s1", "PRIMARY", "same"),
+            SourceRef("s2", "SECONDARY", "same"),
         ),
         high_impact=True,
     )
+    assert "HIGH_IMPACT_NEEDS_INDEPENDENT_SUPPORT" in dependent.reasons
+    accepted = decide_source_policy(
+        (
+            SourceRef("s1", "PRIMARY", "one"),
+            SourceRef("s2", "SECONDARY", "two"),
+        ),
+        high_impact=True,
+    )
+    assert accepted.allowed
 
 
 @pytest.mark.integration
